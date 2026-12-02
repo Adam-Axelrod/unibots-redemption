@@ -216,6 +216,25 @@ give Jack and Sami.
 
 For Jack and Sami. Do this before Adam does [part 4](#4-add-a-collaborator).
 
+| Who | Runs | Use the commands for |
+|---|---|---|
+| Jack | Windows | **PowerShell** (the Windows boxes below) |
+| Sami | WSL (Ubuntu inside Windows) | **bash**, typed in the WSL terminal |
+
+**Several computers?** Do this whole part on **each** one, for example an old
+laptop and a new PC. Sign in to Tailscale with the **same** account on every
+one, so Adam's share covers them all without a new invite. Each computer gets
+its **own** SSH key, so the Pi has one key per computer, and each key needs
+adding in [4.1](#41-add-their-key-to-the-pi). Don't copy a private key from one
+computer to another.
+
+**On WSL:** install Tailscale on **Windows**, not inside WSL. WSL uses
+Windows's network, so the Pi is reachable from the WSL terminal. WSL has its
+own home folder, separate from Windows's: a key or `~/.ssh/config` made in
+WSL is not seen by Windows programs, such as VS Code's Remote-SSH when it
+runs on the Windows side, and the other way round. Make the key and config
+where you'll run `ssh`. If you use both, treat them as two computers.
+
 1. Install Tailscale from <https://tailscale.com/download> and sign in with
    **your own** account. Tell Adam the email address you signed in with.
 2. Send Adam your **public** key, the output of:
@@ -253,16 +272,20 @@ For Jack and Sami. Do this before Adam does [part 4](#4-add-a-collaborator).
    Tailscale name, because a shared device's short name doesn't resolve in
    your tailnet.
 
+   On WSL, edit it with `nano ~/.ssh/config`.
+
    On Windows there is no `nano`. Open the file in Notepad from PowerShell,
    creating it first, otherwise Notepad saves it as `config.txt` and `ssh`
    ignores it:
 
    ```powershell
-   if (!(Test-Path ~/.ssh/config)) { New-Item ~/.ssh/config }
-   notepad ~/.ssh/config
+   if (!(Test-Path $HOME\.ssh\config)) { New-Item $HOME\.ssh\config }
+   notepad $HOME\.ssh\config
    ```
 
-   Or, with VS Code installed, `code ~/.ssh/config`.
+   Use `$HOME`, not `~`. PowerShell's own commands understand `~`, but
+   Notepad is a separate program and gets `~` literally, so it says it cannot
+   find the file. Or, with VS Code installed, `code $HOME\.ssh\config`.
 
 5. Once Adam says your key is added, log in:
 
@@ -295,7 +318,10 @@ The key must stay on **one line, with a space after `ssh-ed25519`**. If that
 space is lost in copying, the Pi silently ignores the key and asks for the
 password instead. The text after the key is just a label: keys made on Windows
 often have none, so add the person's name, as above, so you can tell the keys
-apart later. To check every key's type and label:
+apart later. Someone with several computers has one line per computer, so put
+the computer in the label too, e.g. `jack-new-pc`. Never replace an old line
+with a new one: that cuts off the old computer. To check every key's type and
+label:
 
 ```bash
 ssh rpi5 'cut -d" " -f1,3 ~/.ssh/authorized_keys'
@@ -317,7 +343,9 @@ on your tailnet is visible to them.
 
 1. Revoke the share in the same **Share…** dialog. This alone cuts off their
    access.
-2. Delete their line from `~/.ssh/authorized_keys` on the Pi. While you're
+2. Delete their lines (one per computer) from `~/.ssh/authorized_keys` on the
+   Pi. To retire one computer but keep the person, delete only that
+   computer's line, and leave the share alone. While you're
    there, check that every remaining line is a key you recognise.
 
 ---
@@ -391,6 +419,8 @@ personal login.
 | `raspberrypi` shows as offline in `tailscale status` | The Pi has no internet. Check eduroam with a keyboard: `nmcli connection show --active`, and the [reconnect check](#3-make-it-work-with-nobody-there). |
 | Collaborator can't see `raspberrypi` | They accepted the invite with a different email from the one their Tailscale account uses. Re-share to the right address. |
 | Connection works but is slow | Eduroam is blocking direct UDP, so Tailscale is using a relay. `tailscale ping raspberrypi` shows `via DERP`. Fine for SSH. |
+| Notepad: `cannot find the file` | You used `~` in the path. Use `notepad $HOME\.ssh\config`, as in [part 3](#3-collaborators-laptop). If `dir $HOME\.ssh` shows `config.txt`, rename it: `ren $HOME\.ssh\config.txt config`. |
+| Works from one computer, not another | Each computer has its own key. Has the new computer's key been added to the Pi? Is Tailscale running on it and signed in with the same account? On WSL, are the key and config on the side (WSL or Windows) you're running `ssh` from? |
 | `Permission denied (publickey)` | Your key isn't in `~/.ssh/authorized_keys` on the Pi. Send your `~/.ssh/id_ed25519.pub` to Adam again. |
 | Asked for `pi@raspberrypi's password` every time | The Pi isn't accepting your key: it's missing from `~/.ssh/authorized_keys` or was mangled when pasted. Adam: run the check in [4.1](#41-add-their-key-to-the-pi). |
 | Asked for `Enter passphrase for key` | The key is working; you set a passphrase when making it. Load it once per session with `ssh-add`, or remove it with `ssh-keygen -p`. |
