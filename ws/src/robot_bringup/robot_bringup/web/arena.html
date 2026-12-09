@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arena Viewer</title>
+<style>
+  :root {
+    --bg: #0f1419; --panel: #171d24; --line: #2a333d; --grid: #1e262e;
+    --ink: #e6edf3; --dim: #8b98a5; --wall: #7d8b99; --own: #f5c542;
+    --robot: #4dd4c0; --on: #4dd4c0; --off: #f5a35c; --odom: #8b98a5;
+    --cloud: #c58af9; --bad: #e5534b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    display: flex; flex-direction: column; min-height: 100vh;
+  }
+  header {
+    padding: 12px 16px; border-bottom: 1px solid var(--line);
+    display: flex; gap: 16px; align-items: baseline; flex-wrap: wrap;
+  }
+  h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  #status { margin-left: auto; color: var(--dim); }
+  #status.live { color: var(--robot); }
+  #status.stale { color: var(--bad); font-weight: 600; }
+  main { flex: 1; display: flex; padding: 16px; gap: 16px; flex-wrap: wrap; }
+  #wrap { flex: 1; min-width: 300px; max-width: calc(100vh - 90px); }
+  canvas {
+    width: 100%; aspect-ratio: 1; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 8px; display: block;
+  }
+  aside { width: 270px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 8px; padding: 12px; margin-bottom: 12px;
+  }
+  .card h2 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .08em;
+    color: var(--dim); margin: 0 0 8px; font-weight: 600;
+  }
+  .row { display: flex; justify-content: space-between; gap: 8px; }
+  .row span:last-child { color: var(--robot); text-align: right; }
+  .row.bad span:last-child { color: var(--bad); font-weight: 600; }
+  button {
+    font: inherit; font-size: 12px; color: var(--ink); background: #222b34;
+    border: 1px solid var(--line); border-radius: 4px; padding: 3px 8px; cursor: pointer;
+  }
+  label { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+  .key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
+  .hint { color: var(--dim); font-size: 12px; margin: 0; }
+  .hint + .hint { margin-top: 6px; }
+  @media (max-width: 720px) { aside { width: 100%; } }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Arena Viewer</h1>
+  <span class="hint" id="meta">waiting for /arena_pose…</span>
+  <span id="status">connecting…</span>
+</header>
+
+<main>
+  <div id="wrap"><canvas id="c"></canvas></div>
+  <aside>
+    <div class="card">
+      <h2>Where it thinks it is</h2>
+      <div class="row"><span>x (along our wall)</span><span id="x">–</span></div>
+      <div class="row"><span>y (out from it)</span><span id="y">–</span></div>
+      <div class="row"><span>heading</span><span id="th">–</span></div>
+      <div class="row"><span>uncertainty</span><span id="sd">–</span></div>
+    </div>
+    <div class="card">
+      <h2>How well it fits</h2>
+      <div class="row" id="match-row"><span>lidar points on a wall</span><span id="match">–</span></div>
+      <div class="row"><span>wheels alone are off by</span><span id="drift">–</span></div>
+      <div class="row"><span>rate</span><span id="hz">–</span></div>
+    </div>
+    <div class="card">
+      <h2>Show</h2>
+      <label><input type="checkbox" id="show-scan" checked>lidar points:</label>
+      <p class="hint" style="margin:0 0 4px 24px">
+        <span class="key" style="background:var(--on)"></span> on a wall &nbsp;
+        <span class="key" style="background:var(--off)"></span> off one</p>
+      <label><input type="checkbox" id="show-cloud" checked>
+        <span class="key" style="background:var(--cloud)"></span>particles</label>
+      <label><input type="checkbox" id="show-odom" checked>
+        <span class="key" style="background:var(--odom)"></span>wheels alone</label>
+      <p class="hint" style="margin-top:8px"><button id="clear">clear trails</button></p>
+    </div>
+    <div class="card">
+      <h2>Checking it</h2>
+      <p class="hint">Our wall is the <span style="color:var(--own)">yellow</span>
+        one, at the bottom. The robot starts against its middle, facing up.</p>
+      <p class="hint">If the estimate is right, the lidar dots sit on the drawn
+        walls. Dots shifted or rotated against the walls mean it is off by that much.
+        Dots off the walls inside the arena are other things: robots, people, boxes.</p>
+      <p class="hint">To check against reality, stop the robot and measure from
+        the wall on its left (x) and our wall (y) to the centre of the robot
+        with a tape. Compare with the numbers above.</p>
+    </div>
+  </aside>
+</main>
+
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const $ = id => document.getElementById(id);
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+const ROBOT = 0.20;            // our chassis is 200 x 200 mm
+const ON_WALL = 0.05;          // a lidar point this close to a wall counts as on it
+const NET = 0.76;              // the scoring net, and the grey lines, are 760 mm apart
+
+let msg = null;                // latest state from the robot
+let trail = [], odomTrail = []; // kept by arena_viewer; we add to them as we go
+let trailsId = null;           // changes when the trails are cleared
+let lastAt = 0, stamps = [];
+
+// ------------------------------------------------------------ frames
+// Arena metres -> canvas pixels. +y is up on screen, so it is flipped.
+let scale = 100, ox = 0, oy = 0;
+function fit(arena) {
+  const xs = arena.map(p => p[0]), ys = arena.map(p => p[1]);
+  const pad = 0.2;
+  const minX = Math.min(...xs) - pad, maxX = Math.max(...xs) + pad;
+  const minY = Math.min(...ys) - pad, maxY = Math.max(...ys) + pad;
+  scale = Math.min(canvas.width / (maxX - minX), canvas.height / (maxY - minY));
+  ox = canvas.width / 2 - (minX + maxX) / 2 * scale;
+  oy = canvas.height / 2 + (minY + maxY) / 2 * scale;
+}
+const tx = x => x * scale + ox;
+const ty = y => -y * scale + oy;
+const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
+
+// Distance from a point to the nearest wall: any polygon, inside or out.
+function wallDistance(px, py, poly) {
+  let best = Infinity;
+  for (let i = 0; i < poly.length; i++) {
+    const [x1, y1] = poly[i], [x2, y2] = poly[(i + 1) % poly.length];
+    const sx = x2 - x1, sy = y2 - y1, l2 = sx * sx + sy * sy;
+    const t = l2 ? Math.max(0, Math.min(1, ((px - x1) * sx + (py - y1) * sy) / l2)) : 0;
+    best = Math.min(best, Math.hypot(px - (x1 + t * sx), py - (y1 + t * sy)));
+  }
+  return best;
+}
+
+// ------------------------------------------------------------ drawing
+function resize() {
+  const px = Math.round(canvas.clientWidth * devicePixelRatio);
+  if (canvas.width !== px) { canvas.width = canvas.height = px; }
+}
+
+function draw() {
+  resize();
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (!msg || !msg.arena) return;
+  const arena = msg.arena;
+  fit(arena);
+  const lw = Math.max(1, devicePixelRatio);
+
+  // 500 mm floor tiles
+  const size = Math.max(...arena.map(p => p[0]));
+  ctx.strokeStyle = css('--grid'); ctx.lineWidth = lw;
+  for (let v = 0.5; v < size - 1e-6; v += 0.5) {
+    ctx.beginPath(); ctx.moveTo(tx(v), ty(0)); ctx.lineTo(tx(v), ty(size)); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(tx(0), ty(v)); ctx.lineTo(tx(size), ty(v)); ctx.stroke();
+  }
+
+  // walls, then our own wall and its grey start lines on top
+  ctx.strokeStyle = css('--wall'); ctx.lineWidth = 4 * lw; ctx.beginPath();
+  arena.forEach(([x, y], i) => i ? ctx.lineTo(tx(x), ty(y)) : ctx.moveTo(tx(x), ty(y)));
+  ctx.closePath(); ctx.stroke();
+  ctx.strokeStyle = css('--own'); ctx.beginPath();
+  ctx.moveTo(tx(0), ty(0)); ctx.lineTo(tx(size), ty(0)); ctx.stroke();
+  ctx.fillStyle = css('--dim');
+  for (const gx of [size / 2 - NET / 2, size / 2 + NET / 2]) {
+    ctx.fillRect(tx(gx) - lw, ty(0) - 8 * lw, 2 * lw, 12 * lw);
+  }
+
+  const pose = msg.pose;
+
+  // wheels alone: trail and outline
+  if ($('show-odom').checked && msg.wheels) {
+    path(odomTrail, css('--odom'), [4, 4]);
+    robot(msg.wheels, css('--odom'), false);
+  }
+
+  // particle cloud
+  if ($('show-cloud').checked && msg.particles) {
+    ctx.fillStyle = css('--cloud');
+    for (const [x, y] of msg.particles) ctx.fillRect(tx(x) - lw, ty(y) - lw, 2 * lw, 2 * lw);
+  }
+
+  // estimated trail
+  path(trail, css('--robot'), []);
+
+  // lidar points, placed using the estimate
+  if ($('show-scan').checked && msg.scan) {
+    const s = msg.scan, on = css('--on'), off = css('--off');
+    s.ranges_mm.forEach((mm, i) => {
+      const r = mm / 1000;
+      if (!(r > Math.max(s.range_min, 0.15) && r < s.range_max)) return;
+      const a = pose.th + s.angle_min + i * s.angle_increment;
+      const x = pose.x + r * Math.cos(a), y = pose.y + r * Math.sin(a);
+      ctx.fillStyle = wallDistance(x, y, arena) < ON_WALL ? on : off;
+      ctx.beginPath(); ctx.arc(tx(x), ty(y), 2.2 * lw, 0, 2 * Math.PI); ctx.fill();
+    });
+  }
+
+  // uncertainty: a 2-sigma circle
+  const sd = Math.max(pose.sd_x, pose.sd_y);
+  ctx.strokeStyle = css('--cloud'); ctx.lineWidth = lw; ctx.setLineDash([3, 3]);
+  ctx.beginPath(); ctx.arc(tx(pose.x), ty(pose.y), Math.max(2 * sd * scale, 3), 0, 2 * Math.PI);
+  ctx.stroke(); ctx.setLineDash([]);
+
+  robot(pose, css('--robot'), true);
+}
+
+function path(points, colour, dash) {
+  if (points.length < 2) return;
+  ctx.strokeStyle = colour; ctx.lineWidth = 1.5 * devicePixelRatio; ctx.setLineDash(dash);
+  ctx.beginPath();
+  points.forEach(([x, y], i) => i ? ctx.lineTo(tx(x), ty(y)) : ctx.moveTo(tx(x), ty(y)));
+  ctx.stroke(); ctx.setLineDash([]);
+}
+
+// The 200 mm chassis, with a line from its centre to its front.
+function robot(p, colour, filled) {
+  const h = ROBOT / 2 * scale;
+  ctx.save();
+  ctx.translate(tx(p.x), ty(p.y));
+  ctx.rotate(-p.th);
+  ctx.lineWidth = 2 * devicePixelRatio; ctx.strokeStyle = colour;
+  if (filled) { ctx.fillStyle = colour + '40'; ctx.fillRect(-h, -h, 2 * h, 2 * h); }
+  ctx.strokeRect(-h, -h, 2 * h, 2 * h);
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(h * 1.5, 0); ctx.stroke();
+  ctx.restore();
+}
+
+// ------------------------------------------------------------ live data
+function addTo(list, x, y) {
+  const last = list[list.length - 1];
+  if (!last || Math.hypot(x - last[0], y - last[1]) > 0.02) {
+    list.push([x, y]);
+    if (list.length > 5000) list.shift();
+  }
+}
+
+// Clearing happens in arena_viewer, so every open page clears together.
+$('clear').onclick = () => fetch('/clear', { method: 'POST' }).catch(() => {});
+for (const id of ['show-scan', 'show-cloud', 'show-odom']) $(id).onchange = draw;
+addEventListener('resize', draw);
+
+function update(m) {
+  const p = m.pose;
+  if (m.trails_id !== trailsId) { trail = []; odomTrail = []; trailsId = m.trails_id; }
+  msg = m;
+  addTo(trail, p.x, p.y);
+  const w = m.wheels;
+  if (w) {
+    addTo(odomTrail, w.x, w.y);
+    $('drift').textContent = (Math.hypot(w.x - p.x, w.y - p.y) * 100).toFixed(1) + ' cm, '
+      + (wrap(w.th - p.th) * 180 / Math.PI).toFixed(1) + '°';
+  }
+
+  $('x').textContent = p.x.toFixed(3) + ' m';
+  $('y').textContent = p.y.toFixed(3) + ' m';
+  $('th').textContent = (p.th * 180 / Math.PI).toFixed(1) + '°';
+  $('sd').textContent = '±' + (Math.max(p.sd_x, p.sd_y) * 100).toFixed(1) + ' cm, ±'
+    + (p.sd_th * 180 / Math.PI).toFixed(1) + '°';
+
+  if (m.scan && m.arena) {
+    let n = 0, hit = 0;
+    m.scan.ranges_mm.forEach((mm, i) => {
+      const r = mm / 1000;
+      if (!(r > Math.max(m.scan.range_min, 0.15) && r < m.scan.range_max)) return;
+      const a = p.th + m.scan.angle_min + i * m.scan.angle_increment;
+      n++;
+      if (wallDistance(p.x + r * Math.cos(a), p.y + r * Math.sin(a), m.arena) < ON_WALL) hit++;
+    });
+    const pct = n ? Math.round(100 * hit / n) : 0;
+    $('match').textContent = n ? pct + '%' : 'no scan';
+    $('match-row').classList.toggle('bad', pct < 50);
+  }
+  $('meta').textContent = m.arena
+    ? `arena ${Math.max(...m.arena.map(q => q[0])).toFixed(2)} m square`
+    : 'waiting for /arena…';
+
+  const now = performance.now();
+  stamps = stamps.filter(t => now - t < 2000).concat(now);
+  if (stamps.length > 1) $('hz').textContent = ((stamps.length - 1) / ((now - stamps[0]) / 1000)).toFixed(1) + ' Hz';
+  lastAt = now;
+  draw();
+}
+
+const src = new EventSource('/stream');
+// Sent once on connecting: everything so far, so a page opened mid-run is complete.
+src.addEventListener('history', e => {
+  const h = JSON.parse(e.data);
+  trail = h.trail; odomTrail = h.odom_trail; trailsId = h.trails_id;
+});
+src.onmessage = e => update(JSON.parse(e.data));
+src.onopen = () => { $('status').textContent = 'connected'; $('status').className = ''; };
+src.onerror = () => { $('status').textContent = 'disconnected'; $('status').className = 'stale'; };
+setInterval(() => {
+  const el = $('status');
+  if (src.readyState !== EventSource.OPEN) return;
+  if (performance.now() - lastAt < 1000) { el.textContent = 'live'; el.className = 'live'; }
+  else { el.textContent = 'no /arena_pose: is arena_localizer running?'; el.className = 'stale'; }
+}, 500);
+</script>
+</body>
+</html>

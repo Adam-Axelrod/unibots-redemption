@@ -6,7 +6,9 @@ against the simulator runs unchanged on the real car:
 
     subscribes  /cmd_vel   geometry_msgs/Twist     (your commands)
     publishes   /scan      sensor_msgs/LaserScan   (simulated lidar)
-    publishes   /odom      nav_msgs/Odometry       (where the robot thinks it is)
+    publishes   /odom      nav_msgs/Odometry       (where the wheels think it is:
+                                                    exact, unless odom_noise or
+                                                    odom_turn_error is set)
     broadcasts  odom -> base_footprint TF
 
 There is no physics engine. The robot is a point that integrates the velocity
@@ -17,12 +19,13 @@ Run it:   ros2 launch robot_bringup sim.launch.py
 Watch it: http://localhost:8080
 """
 import math
+import random
 
 import rclpy
 from rclpy.node import Node
 from rclpy.executors import ExternalShutdownException
 
-from geometry_msgs.msg import Twist, TransformStamped
+from geometry_msgs.msg import PoseWithCovarianceStamped, Twist, TransformStamped
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
 from tf2_ros import TransformBroadcaster
@@ -49,6 +52,10 @@ class SimNode(Node):
         self.declare_parameter('robot_radius', 0.12)   # metres, for collisions
         self.declare_parameter('cmd_timeout', 0.5)     # stop if commands stop
         self.declare_parameter('viz_port', 8080)
+        # Make /odom drift like real mecanum odometry, so position estimates
+        # that correct it (arena_localizer) have something to correct. 0 = exact.
+        self.declare_parameter('odom_noise', 0.0)       # random error, fraction of each move
+        self.declare_parameter('odom_turn_error', 0.0)  # e.g. 0.05: reports 5% more turn
 
         world_name = self.get_parameter('world').value
         self.rate = self.get_parameter('rate').value
@@ -56,6 +63,8 @@ class SimNode(Node):
         self.range_max = self.get_parameter('scan_range_max').value
         self.radius = self.get_parameter('robot_radius').value
         self.cmd_timeout = self.get_parameter('cmd_timeout').value
+        self.odom_noise = self.get_parameter('odom_noise').value
+        self.odom_turn_error = self.get_parameter('odom_turn_error').value
 
         self.world = world_lib.load(world_name)
         self.segments = self.world['segments']
@@ -66,12 +75,19 @@ class SimNode(Node):
         self.last_cmd_time = self.get_clock().now()
         self.trail = [(self.x, self.y)]
         self.collided = False
+        # What the wheels think: starts at the true pose, then drifts.
+        self.ox, self.oy, self.otheta = self.x, self.y, self.theta
+        self.estimate = None        # from /arena_pose, if anything publishes it
+        self.estimate_trail = []
 
         # --- ROS interface: identical to the real robot ---
         self.create_subscription(Twist, 'cmd_vel', self.on_cmd_vel, 10)
         self.scan_pub = self.create_publisher(LaserScan, 'scan', 10)
         self.odom_pub = self.create_publisher(Odometry, 'odom', 10)
         self.tf_broadcaster = TransformBroadcaster(self)
+        # Only to draw it next to the true robot. The sim never acts on it.
+        self.create_subscription(
+            PoseWithCovarianceStamped, 'arena_pose', self.on_estimate, 10)
 
         # --- browser visualiser ---
         self.viz = VizServer(self.get_parameter('viz_port').value, self.world)
@@ -91,6 +107,22 @@ class SimNode(Node):
         self.vy = msg.linear.y      # mecanum wheels can strafe sideways
         self.wz = msg.angular.z
         self.last_cmd_time = self.get_clock().now()
+
+    def on_estimate(self, msg: PoseWithCovarianceStamped):
+        p = msg.pose.pose
+        theta = 2.0 * math.atan2(p.orientation.z, p.orientation.w)
+        cov = msg.pose.covariance
+        self.estimate = {
+            'x': p.position.x, 'y': p.position.y, 'theta': theta,
+            'sd_xy': math.sqrt(max(cov[0], cov[7], 0.0)),
+        }
+        t = self.estimate_trail
+        if t and math.hypot(p.position.x - t[-1][0], p.position.y - t[-1][1]) > 0.5:
+            t.clear()               # the localizer restarted: start a new trail
+        if not t or math.hypot(p.position.x - t[-1][0], p.position.y - t[-1][1]) > 0.02:
+            t.append((p.position.x, p.position.y))
+            if len(t) > 4000:
+                t.pop(0)
 
     def _browser_override(self):
         """Arrow-key driving from the web page, when there is no /cmd_vel."""
@@ -114,15 +146,22 @@ class SimNode(Node):
         nx = self.x + (self.vx * cos_t - self.vy * sin_t) * self.dt
         ny = self.y + (self.vx * sin_t + self.vy * cos_t) * self.dt
 
-        # Collision: refuse the move if it would put us inside a wall.
-        if world_lib.min_distance((nx, ny), self.segments) > self.radius:
+        # Collision: refuse the move if it would put us inside a wall. Moving
+        # away from a wall is always allowed, so a robot starting against one
+        # (as in a match) can drive off it.
+        clearance = world_lib.min_distance((nx, ny), self.segments)
+        if (clearance > self.radius
+                or clearance > world_lib.min_distance((self.x, self.y), self.segments)):
+            moved = (self.vx * self.dt, self.vy * self.dt)   # in the robot's frame
             self.x, self.y = nx, ny
             self.collided = False
         else:
+            moved = (0.0, 0.0)
             self.collided = True
 
         self.theta = math.atan2(math.sin(self.theta + self.wz * self.dt),
                                 math.cos(self.theta + self.wz * self.dt))
+        self._update_odometry(moved, self.wz * self.dt)
 
         if math.hypot(self.x - self.trail[-1][0], self.y - self.trail[-1][1]) > 0.05:
             self.trail.append((self.x, self.y))
@@ -139,7 +178,30 @@ class SimNode(Node):
             'ranges': ranges,
             'angle_min': -math.pi,
             'angle_increment': 2.0 * math.pi / self.beams,
+            'odom': {'x': self.ox, 'y': self.oy, 'theta': self.otheta},
+            'estimate': self.estimate,
+            'estimate_trail': self.estimate_trail,
         })
+
+    def _update_odometry(self, moved, turned):
+        """Integrate what the wheels would report: the true move, with errors.
+
+        moved is (forward, sideways) in the robot's own frame. It is applied
+        along the odometry's own heading, so a heading error bends the whole
+        path after it, as on the real robot. Blocked by a wall, the sim reports
+        no movement; a real robot's wheels might spin and report some.
+        """
+        fwd, side = moved
+        if self.odom_noise > 0.0:
+            fwd *= 1.0 + random.gauss(0.0, self.odom_noise)
+            side *= 1.0 + random.gauss(0.0, self.odom_noise)
+            turned *= 1.0 + random.gauss(0.0, self.odom_noise)
+        turned *= 1.0 + self.odom_turn_error
+        oc, os_ = math.cos(self.otheta), math.sin(self.otheta)
+        self.ox += oc * fwd - os_ * side
+        self.oy += os_ * fwd + oc * side
+        self.otheta = math.atan2(math.sin(self.otheta + turned),
+                                 math.cos(self.otheta + turned))
 
     # ----------------------------------------------------------------- output
 
@@ -166,14 +228,14 @@ class SimNode(Node):
 
     def publish_odom(self):
         now = self.get_clock().now().to_msg()
-        qx, qy, qz, qw = yaw_to_quaternion(self.theta)
+        qx, qy, qz, qw = yaw_to_quaternion(self.otheta)
 
         odom = Odometry()
         odom.header.stamp = now
         odom.header.frame_id = 'odom'
         odom.child_frame_id = 'base_footprint'
-        odom.pose.pose.position.x = self.x
-        odom.pose.pose.position.y = self.y
+        odom.pose.pose.position.x = self.ox
+        odom.pose.pose.position.y = self.oy
         odom.pose.pose.orientation.x = qx
         odom.pose.pose.orientation.y = qy
         odom.pose.pose.orientation.z = qz
@@ -187,8 +249,8 @@ class SimNode(Node):
         tf.header.stamp = now
         tf.header.frame_id = 'odom'
         tf.child_frame_id = 'base_footprint'
-        tf.transform.translation.x = self.x
-        tf.transform.translation.y = self.y
+        tf.transform.translation.x = self.ox
+        tf.transform.translation.y = self.oy
         tf.transform.rotation.x = qx
         tf.transform.rotation.y = qy
         tf.transform.rotation.z = qz

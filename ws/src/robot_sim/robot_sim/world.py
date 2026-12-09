@@ -59,10 +59,45 @@ def l_shaped_room():
     }
 
 
+def _arena(name, size, robots=()):
+    """A Unibots arena, in the frame arena_localizer uses: our wall runs along
+    y = 0 from x = 0 to x = size, and the robot starts in the middle of it, its
+    200 mm chassis touching the wall, facing into the arena. robots are other
+    200 mm robots, as (x, y) centres."""
+    segs = _rect(size / 2.0, size / 2.0, size, size)
+    for cx, cy in robots:
+        segs += _rect(cx, cy, 0.2, 0.2)
+    return {
+        'name': name,
+        'size': (size, size),
+        'start': (size / 2.0, 0.10, math.pi / 2.0),
+        'segments': segs,
+    }
+
+
+def unibots_arena():
+    """The competition arena: 2.5 m square. Use with arena_localizer."""
+    return _arena('unibots_arena', 2.5)
+
+
+def mock_arena():
+    """Our 2 m practice arena. arena_localizer needs -p arena_size:=2.0."""
+    return _arena('mock_arena', 2.0)
+
+
+def busy_arena():
+    """The competition arena with three other robots parked in it. The lidar
+    sees them, so this checks they don't pull the position estimate off."""
+    return _arena('busy_arena', 2.5, robots=[(1.25, 2.3), (0.4, 1.4), (1.9, 1.0)])
+
+
 WORLDS = {
     'empty_room': empty_room,
     'furnished_room': furnished_room,
     'l_shaped_room': l_shaped_room,
+    'unibots_arena': unibots_arena,
+    'mock_arena': mock_arena,
+    'busy_arena': busy_arena,
 }
 
 

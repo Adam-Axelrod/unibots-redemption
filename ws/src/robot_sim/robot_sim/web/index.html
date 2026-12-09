@@ -9,6 +9,7 @@
     --bg: #0f1419; --panel: #171d24; --line: #2a333d;
     --ink: #e6edf3; --dim: #8b98a5;
     --robot: #4dd4c0; --ray: #f5a35c; --trail: #3b6ea8; --hit: #e5534b;
+    --est: #c58af9; --odom: #8b98a5;
   }
   * { box-sizing: border-box; }
   body {
@@ -66,6 +67,18 @@
       <div class="row"><span>x</span><span id="px">–</span></div>
       <div class="row"><span>y</span><span id="py">–</span></div>
       <div class="row"><span>heading</span><span id="pt">–</span></div>
+    </div>
+    <div class="card" id="loc-card" hidden>
+      <h2>Localisation</h2>
+      <p class="hint">
+        <span style="color:var(--robot)">&#9650;</span> true pose &middot;
+        <span style="color:var(--est)">&#9651;</span> arena_localizer &middot;
+        <span style="color:var(--odom)">&#9651;</span> wheels alone
+      </p>
+      <div class="row"><span>estimate</span><span id="ex">–</span></div>
+      <div class="row"><span>error</span><span id="eerr">–</span></div>
+      <div class="row"><span>heading error</span><span id="eth">–</span></div>
+      <div class="row"><span>wheels' error</span><span id="oerr">–</span></div>
     </div>
     <div class="card">
       <h2>Velocity</h2>
@@ -156,7 +169,33 @@ function draw() {
   }
   ctx.stroke();
 
+  if (state && state.estimate_trail && state.estimate_trail.length) {
+    ctx.strokeStyle = css('--est'); ctx.lineWidth = 1.5; ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    state.estimate_trail.forEach(([x, y], i) => i ? ctx.lineTo(tx(x), ty(y)) : ctx.moveTo(tx(x), ty(y)));
+    ctx.stroke(); ctx.setLineDash([]);
+  }
+
   if (state && typeof state.x === 'number') drawRobot(state);
+  if (state && state.estimate) {
+    if (state.odom) drawOutline(state.odom, css('--odom'));
+    drawOutline(state.estimate, css('--est'));
+  }
+}
+
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+// An outlined robot, for poses that are guesses rather than the truth.
+function drawOutline(p, colour) {
+  const r = 0.14 * scale;
+  ctx.save();
+  ctx.translate(tx(p.x), ty(p.y));
+  ctx.rotate(-p.theta);
+  ctx.strokeStyle = colour; ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(r * 1.4, 0); ctx.lineTo(-r, r * 0.85); ctx.lineTo(-r, -r * 0.85);
+  ctx.closePath(); ctx.stroke();
+  ctx.restore();
 }
 
 function drawRobot(s) {
@@ -201,6 +240,17 @@ src.onmessage = e => {
   document.getElementById('vx').textContent = fmt(state.vx) + ' m/s';
   document.getElementById('vy').textContent = fmt(state.vy) + ' m/s';
   document.getElementById('wz').textContent = fmt(state.wz) + ' rad/s';
+  const est = state.estimate;
+  document.getElementById('loc-card').hidden = !est;
+  if (est) {
+    const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
+    const cm = p => (Math.hypot(p.x - state.x, p.y - state.y) * 100).toFixed(1) + ' cm';
+    document.getElementById('ex').textContent = `${fmt(est.x)}, ${fmt(est.y)} m`;
+    document.getElementById('eerr').textContent = cm(est);
+    document.getElementById('eth').textContent =
+      (wrap(est.theta - state.theta) * 180 / Math.PI).toFixed(1) + '°';
+    document.getElementById('oerr').textContent = state.odom ? cm(state.odom) : '–';
+  }
   const col = document.getElementById('collision');
   col.textContent = state.collided ? 'BLOCKED — touching a wall' : 'clear';
   col.className = state.collided ? 'warn' : 'hint';
