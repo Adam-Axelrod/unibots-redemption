@@ -27,6 +27,7 @@ setup(
             'odom_tf = robot_bringup.odom_tf:main',
             'lidar_viewer = robot_bringup.lidar_viewer:main',
             'arena_viewer = robot_bringup.arena_viewer:main',
+            'run_recorder = robot_bringup.run_recorder:main',
         ],
     },
 )
