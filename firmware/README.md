@@ -41,6 +41,11 @@ Differences from Yahboom's firmware, on purpose:
 - **It stops itself on a wheel fault.** If a wheel runs against its command or
   stalls at the power limit, all four stop until a reset, and the buzzer beeps
   once a second. A backwards encoder would otherwise run away at full power.
+- **After a reset it ignores a node that was already driving.** Until `/cmd_vel`
+  has gone 2 s without a moving command (`ARM_QUIET_MS`), moving commands are
+  dropped and the buzzer chirps briefly once a second. So pressing reset stops a
+  runaway node for good: Ctrl-C it, and the next node you start drives normally.
+  Zero commands don't count, so a node waiting for the start button is fine.
 - **The node is called `unibots_board`**, not `YB_Car_Node`.
 
 ## Layout
@@ -53,6 +58,7 @@ Differences from Yahboom's firmware, on purpose:
 | `main/wheel_ctl.c` | Speed control and fault detection. Tested on a laptop |
 | `main/ms200.c` | Lidar packet parser. Tested on a laptop |
 | `main/motors.c` | PWM, encoders, control loop, command watchdog |
+| `main/arming.c` | Ignores stale commands after a reset. Tested on a laptop |
 | `main/lidar.c`, `imu.c`, `periph.c` | The other hardware |
 | `main/main.c`, `transport.c` | micro-ROS topics and the serial link |
 
@@ -110,10 +116,12 @@ Build on a laptop (`chassis.h` must already be filled in), and copy the result a
 `build/` is not in git, so a `git pull` will not bring it.
 
 ```bash
-# on the laptop, from the repo root
-rsync -a --relative firmware/build/./flash_args firmware/build/./bootloader/bootloader.bin \
-    firmware/build/./partition_table/partition-table.bin firmware/build/./unibots_firmware.bin \
-    rpi5:Projects/unibots-redemption/firmware/build/
+# on the laptop, from the repo root. tar rather than rsync --relative, which the
+# rsync that ships with macOS ignores, nesting the files a folder too deep.
+COPYFILE_DISABLE=1 tar --no-xattrs -C firmware/build -cf - flash_args \
+    bootloader/bootloader.bin partition_table/partition-table.bin unibots_firmware.bin \
+  | ssh rpi5 'mkdir -p ~/Projects/unibots-redemption/firmware/build &&
+             tar -C ~/Projects/unibots-redemption/firmware/build -xf -'
 
 # on the Pi, with the agent stopped
 cd ~/Projects/unibots-redemption/firmware/build
