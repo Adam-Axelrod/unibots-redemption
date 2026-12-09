@@ -31,7 +31,8 @@ runs=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$HOST" \
     "cd $REMOTE 2>/dev/null || exit 0
      for d in run_*/; do
          [ -d \"\$d\" ] && [ ! -e \"\${d}.recording\" ] && echo \"\${d%/}\"
-     done" 2>/dev/null)
+     done
+     exit 0" 2>/dev/null)                # ssh's own failure is 255: unreachable
 reached=$?
 
 # Log only when the robot comes and goes, not every minute it is switched off.
