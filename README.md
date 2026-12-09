@@ -64,6 +64,32 @@ The sim page (:8080) draws the estimate next to the true robot, with the error.
 `world:=unibots_arena` is the full 2.5 m arena (drop `arena_size`), and
 `busy_arena` adds three parked robots.
 
+### Replaying a real run
+
+The robot records every test run by itself: whenever something publishes
+`/cmd_vel`, `run_recorder` saves every topic, plus each node's parameters, to
+`ws/bags/run_<time>/` on the Pi. To have them copied to your Mac automatically,
+once:
+
+```bash
+scripts/install_run_sync.sh       # every minute; a notification per new run
+```
+
+(`scripts/sync_runs.sh` does one copy by hand, on any OS.) Then replay a run in
+a sim container without the simulator running, and watch http://localhost:8082:
+
+```bash
+docker compose run --rm --service-ports sim bash
+colcon build --symlink-install && source install/setup.bash
+ls /ws/bags
+ros2 launch robot_bringup replay.launch.py run:=run_20261210_143012
+ros2 launch robot_bringup replay.launch.py run:=run_20261210_143012 relocalize:=true
+```
+
+`relocalize:=true` replays only the raw sensor data and runs a fresh
+`arena_localizer` on it, with the run's own parameters: the way to test a
+change to the localizer on real data.
+
 ## Write your own
 
 1. Copy [`square_driver.py`](ws/src/robot_control/robot_control/square_driver.py)

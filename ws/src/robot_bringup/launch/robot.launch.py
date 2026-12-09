@@ -11,6 +11,9 @@ Only if the lidar is plugged into the Pi instead (see docs/hardware/lidar.md):
     ros2 launch robot_bringup robot.launch.py lidar:=true
     ros2 launch robot_bringup robot.launch.py lidar:=true lidar_port:=/dev/ttyACM0
 
+Every test run is recorded to ws/bags/run_<time>/ (see run_recorder.py). Off:
+    ros2 launch robot_bringup robot.launch.py record:=false
+
 Check it worked:
     ros2 topic echo /scan --once     # lidar is alive
     ros2 topic echo /odom --once     # ESP32 + agent are alive
@@ -25,6 +28,7 @@ from launch_ros.actions import Node
 def generate_launch_description():
     lidar = LaunchConfiguration('lidar')
     lidar_port = LaunchConfiguration('lidar_port')
+    record = LaunchConfiguration('record')
 
     return LaunchDescription([
         DeclareLaunchArgument(
@@ -37,6 +41,18 @@ def generate_launch_description():
             description='lidar serial device. /dev/oradar is the symlink made '
                         'by oradar.rules; fall back to /dev/ttyACM0 if the '
                         'udev rule is not installed'),
+        DeclareLaunchArgument(
+            'record', default_value='true',
+            description='record every run (anything publishing /cmd_vel) to '
+                        'ws/bags/, for scripts/sync_runs.sh to copy to a laptop'),
+
+        Node(
+            package='robot_bringup',
+            executable='run_recorder',
+            name='run_recorder',
+            output='screen',
+            condition=IfCondition(record),
+        ),
 
         # Oradar/Orbbec MS200, for when it is plugged into the Pi over USB.
         # Off by default: ours plugs into the ESP32 board, which publishes
