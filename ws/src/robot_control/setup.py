@@ -25,6 +25,7 @@ setup(
             'room_mapper = robot_control.room_mapper:main',
             'strafe_test = robot_control.strafe_test:main',
             'arena_localizer = robot_control.arena_localizer:main',
+            'arena_sweep = robot_control.arena_sweep:main',
         ],
     },
 )
