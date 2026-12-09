@@ -18,10 +18,12 @@ Run it:   ros2 launch robot_bringup sim.launch.py
 Watch it: http://localhost:8080
 """
 import math
+import random
 
 import rclpy
 from rclpy.node import Node
 from rclpy.executors import ExternalShutdownException
+from rcl_interfaces.msg import ParameterDescriptor
 
 from geometry_msgs.msg import Twist, TransformStamped
 from nav_msgs.msg import Odometry
@@ -31,7 +33,9 @@ from tf2_ros import TransformBroadcaster
 from localisation.sensors import lidar_mount, load_sensor_config
 from robot_sim import world as world_lib
 from robot_sim.collision import collides_with_segments, motion_collides
-from robot_sim.lidar import lidar_world_pose, simulate_ranges
+from robot_sim.lidar import (
+    ScanModel, apply_sensor_errors, beam_angles, blind_sectors, lidar_world_pose,
+    simulate_ranges)
 from robot_sim.viz_server import VizServer
 
 
@@ -71,9 +75,21 @@ class SimNode(Node):
 
         # --- parameters (override: --ros-args -p world:=furnished_room) ---
         self.declare_parameter('world', 'empty_room')
-        self.declare_parameter('rate', 20.0)           # Hz, physics + scan
+        self.declare_parameter('rate', 20.0)           # Hz, physics
+        # The scan model; the defaults are the ideal sensor, and
+        # config/ms200.yaml is the realistic profile.
+        self.declare_parameter('scan_rate', 20.0)      # Hz, /scan
         self.declare_parameter('scan_beams', 180)
+        self.declare_parameter('scan_range_min', 0.05)
         self.declare_parameter('scan_range_max', 12.0)
+        self.declare_parameter('scan_missing_return', 'range_max')  # or 'zero'
+        self.declare_parameter('scan_noise_std_m', 0.0)
+        self.declare_parameter('scan_dropout_prob', 0.0)
+        # Flat [start, end, ...] in LiDAR-frame degrees
+        self.declare_parameter('scan_blind_sectors_deg', [],
+                               ParameterDescriptor(dynamic_typing=True))
+        self.declare_parameter('scan_range_quantum_m', 0.0)
+        self.declare_parameter('lidar_seed', 0)
         self.declare_parameter('cmd_timeout', 0.5)     # stop if commands stop
         self.declare_parameter('viz_port', 8080)
         self.declare_parameter('drive', 'mecanum')     # 'diff': wheels that cannot strafe
@@ -84,9 +100,14 @@ class SimNode(Node):
         self.declare_parameter('start_yaw_deg', '')
 
         world_name = self.get_parameter('world').value
-        self.rate = self.get_parameter('rate').value
-        self.beams = self.get_parameter('scan_beams').value
-        self.range_max = self.get_parameter('scan_range_max').value
+        self.rate = float(self.get_parameter('rate').value)
+        if not (math.isfinite(self.rate) and self.rate > 0):
+            raise ValueError(f'rate must be positive, got {self.rate}')
+        self.scan_model = self._scan_model()
+        self.beam_angles = beam_angles(self.scan_model.beams)
+        # One generator for the whole run, so a seed fixes every scan's errors
+        self.lidar_rng = random.Random(self.get_parameter('lidar_seed').value)
+        self.ranges = []
         self.cmd_timeout = self.get_parameter('cmd_timeout').value
         self.strafe = self.get_parameter('drive').value != 'diff'
 
@@ -128,11 +149,30 @@ class SimNode(Node):
 
         self.dt = 1.0 / self.rate
         self.create_timer(self.dt, self.step)
+        # At equal rates each scan follows its physics step, as it always has
+        self.scan_in_step = self.scan_model.rate_hz == self.rate
+        if not self.scan_in_step:
+            self.create_timer(1.0 / self.scan_model.rate_hz, self.publish_scan)
 
         self.get_logger().info(
             f"simulating '{world_name}' at {self.rate:.0f} Hz, "
+            f'scan {self.scan_model.beams} beams at {self.scan_model.rate_hz:g} Hz, '
             f"{'mecanum' if self.strafe else 'diff'} drive -- "
             f'watch it at http://localhost:{self.get_parameter("viz_port").value}')
+
+    def _scan_model(self):
+        value = self.get_parameter
+        return ScanModel(
+            beams=value('scan_beams').value,
+            rate_hz=float(value('scan_rate').value),
+            range_min=float(value('scan_range_min').value),
+            range_max=float(value('scan_range_max').value),
+            missing_return=value('scan_missing_return').value,
+            noise_std_m=float(value('scan_noise_std_m').value),
+            dropout_prob=float(value('scan_dropout_prob').value),
+            blind_sectors_deg=blind_sectors(value('scan_blind_sectors_deg').value),
+            range_quantum_m=float(value('scan_range_quantum_m').value),
+        )
 
     # ------------------------------------------------------------------ input
 
@@ -182,10 +222,10 @@ class SimNode(Node):
             if len(self.trail) > 4000:
                 self.trail.pop(0)
 
-        lidar = lidar_world_pose((self.x, self.y, self.theta),
-                                 self.lidar_offset, self.lidar_yaw)
-        ranges = self.publish_scan(lidar)
+        if self.scan_in_step:
+            self.publish_scan()
         self.publish_odom()
+        lidar = self._lidar_pose()
         self.viz.update({
             'x': self.x, 'y': self.y, 'theta': self.theta,
             'vx': self.vx, 'vy': self.vy, 'wz': self.wz,
@@ -193,30 +233,37 @@ class SimNode(Node):
             'trail': self.trail,
             'footprint': self.footprint,
             'lidar': {'x': lidar[0], 'y': lidar[1], 'yaw': lidar[2]},
-            'ranges': ranges,
+            'ranges': self.ranges,
             'angle_min': -math.pi,
-            'angle_increment': 2.0 * math.pi / self.beams,
+            'angle_increment': 2.0 * math.pi / self.scan_model.beams,
         })
 
     # ----------------------------------------------------------------- output
 
-    def publish_scan(self, lidar):
+    def _lidar_pose(self):
+        return lidar_world_pose((self.x, self.y, self.theta),
+                                self.lidar_offset, self.lidar_yaw)
+
+    # A snapshot scan from the current pose: no rotation during the sweep yet.
+    def publish_scan(self):
+        model = self.scan_model
         scan = LaserScan()
         scan.header.stamp = self.get_clock().now().to_msg()
         scan.header.frame_id = self.lidar_frame
         scan.angle_min = -math.pi
-        scan.angle_increment = 2.0 * math.pi / self.beams
+        scan.angle_increment = 2.0 * math.pi / model.beams
         # The last beam, not a full turn: angle_max must match len(ranges).
-        scan.angle_max = scan.angle_min + (self.beams - 1) * scan.angle_increment
-        scan.range_min = 0.05
-        scan.range_max = float(self.range_max)
+        scan.angle_max = scan.angle_min + (model.beams - 1) * scan.angle_increment
+        scan.range_min = model.range_min
+        scan.range_max = model.range_max
 
         # Beam angles are relative to the lidar, which is mounted turned.
-        ranges = simulate_ranges(lidar, self.beams, self.segments, self.range_max)
+        ideal = simulate_ranges(self._lidar_pose(), model.beams, self.segments,
+                                model.range_max)
+        self.ranges = apply_sensor_errors(ideal, self.beam_angles, model, self.lidar_rng)
 
-        scan.ranges = ranges
+        scan.ranges = self.ranges
         self.scan_pub.publish(scan)
-        return ranges
 
     def publish_odom(self):
         now = self.get_clock().now().to_msg()

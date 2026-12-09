@@ -1,0 +1,18 @@
+# Simulated Oradar MS200 as our board publishes it; see docs/hardware/lidar.md and firmware/main/main.c.
+# The LiDAR mounting is not here: it lives only in localisation/config/sensors.yaml.
+sim_node:
+  ros__parameters:
+    # Measured on our board, or fixed by its firmware.
+    scan_beams: 360
+    scan_rate: 12.5
+    scan_range_min: 0.12
+    scan_range_max: 8.0
+    scan_missing_return: zero
+    scan_range_quantum_m: 0.001
+
+    # Provisional experimental values, not measured on the hardware.
+    scan_noise_std_m: 0.010
+    scan_dropout_prob: 0.02
+
+    # Simulator physics, independent of the scan, so ground truth is within 10 ms of every scan.
+    rate: 100.0

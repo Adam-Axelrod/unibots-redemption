@@ -5,12 +5,17 @@
     ros2 launch robot_bringup sim.launch.py drive:=diff    # wheels that cannot strafe
     ros2 launch robot_bringup sim.launch.py world:=competition_arena \
         start_x_m:=0.20 start_y_m:=-1.15 start_yaw_deg:=90  # move ground truth only
+    ros2 launch robot_bringup sim.launch.py world:=competition_arena \
+        lidar_profile:=ms200 lidar_seed:=1     # noisy MS200-like scans at 12.5 Hz
 
 Then open http://localhost:8080 and, in another terminal, run whatever you are
 working on:  ros2 run robot_control square_driver
 """
+from pathlib import Path
+
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -18,14 +23,42 @@ from launch_ros.parameter_descriptions import ParameterValue
 from robot_bringup.lidar_tf import lidar_transform
 
 
-def generate_launch_description():
+LIDAR_PROFILES = ('ideal', 'ms200')
+
+
+# The ideal profile is sim_node's own defaults; any other is a parameter file.
+def lidar_profile_parameters(profile):
+    if profile not in LIDAR_PROFILES:
+        raise ValueError(f"lidar_profile must be one of {', '.join(LIDAR_PROFILES)}, "
+                         f'got {profile!r}')
+    if profile == 'ideal':
+        return []
+    share = Path(get_package_share_directory('robot_sim'))
+    return [str(share / 'config' / f'{profile}.yaml')]
+
+
+def _sim_node(context):
     world = LaunchConfiguration('world')
     port = LaunchConfiguration('viz_port')
     drive = LaunchConfiguration('drive')
+    seed = ParameterValue(LaunchConfiguration('lidar_seed'), value_type=int)
     # Kept as strings so an omitted value stays '' rather than a number.
     start = {name: ParameterValue(LaunchConfiguration(name), value_type=str)
              for name in ('start_x_m', 'start_y_m', 'start_yaw_deg')}
+    profile = lidar_profile_parameters(
+        LaunchConfiguration('lidar_profile').perform(context))
 
+    return [Node(
+        package='robot_sim',
+        executable='sim_node',
+        name='sim_node',
+        output='screen',
+        parameters=[*profile, {'world': world, 'viz_port': port, 'drive': drive,
+                               'lidar_seed': seed, **start}],
+    )]
+
+
+def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
             'world', default_value='empty_room',
@@ -48,14 +81,15 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'start_yaw_deg', default_value='',
             description='simulator start heading, map frame, degrees'),
+        DeclareLaunchArgument(
+            'lidar_profile', default_value='ideal',
+            description='ideal | ms200 -- ms200 adds provisional noise and '
+                        'dropout, 360 beams at 12.5 Hz, 0 for no return'),
+        DeclareLaunchArgument(
+            'lidar_seed', default_value='0',
+            description='seed for the simulated LiDAR noise and dropout'),
 
-        Node(
-            package='robot_sim',
-            executable='sim_node',
-            name='sim_node',
-            output='screen',
-            parameters=[{'world': world, 'viz_port': port, 'drive': drive, **start}],
-        ),
+        OpaqueFunction(function=_sim_node),
 
         # The sim publishes odom -> base_footprint itself. These two fill in the
         # rest of the tree so /scan can be transformed like it is on the robot.
