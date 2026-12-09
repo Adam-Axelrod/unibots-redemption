@@ -12,6 +12,11 @@ Each /localisation/pose is paired with the /odom message nearest in stamp,
 if within --tolerance seconds (default 25 ms, half the simulator's 20 Hz step).
 /localisation/valid is an unstamped Bool, so its statistics are reported
 separately rather than attached to individual poses.
+
+With --waypoints, the true_* and loc_err_* columns of a localisation_test
+waypoints.csv are filled in from the same ground truth when recording stops:
+true error is truth against the target, localisation error is the estimate
+against truth. Stop this after localisation_test has written its summary.
 """
 import argparse
 import bisect
@@ -98,7 +103,44 @@ class Recorder(Node):
             self.first_valid_s = self.elapsed()
 
 
-def report(rec, tolerance, csv_path):
+# Fill a localisation_test waypoints.csv with simulator truth at each settled stamp
+def fill_waypoints(path, truths, tolerance):
+    with open(path, newline='') as f:
+        reader = csv.DictReader(f)
+        fields, rows = reader.fieldnames, list(reader)
+    lines = []
+    for row in rows:
+        if not row['pose_stamp'] or not row['est_x']:
+            lines.append(f"  {row['wp_name']:<15} {row['outcome']}")
+            continue
+        est = (float(row['pose_stamp']), float(row['est_x']), float(row['est_y']),
+               math.radians(float(row['est_yaw_deg'])))
+        pairs, _ = pair([est], truths, tolerance)
+        if not pairs:
+            lines.append(f"  {row['wp_name']:<15} {row['outcome']}, no truth within tolerance")
+            continue
+        _, tx, ty, tyaw = pairs[0][1]
+        gx, gy = float(row['target_x']), float(row['target_y'])
+        row.update(true_x=round(tx, 4), true_y=round(ty, 4), true_yaw_deg=round(math.degrees(tyaw), 2),
+                   true_err_m=round(math.hypot(gx - tx, gy - ty), 4),
+                   loc_err_m=round(math.hypot(est[1] - tx, est[2] - ty), 4),
+                   loc_err_yaw_deg=round(math.degrees(abs(wrap(est[3] - tyaw))), 3),
+                   truth_source='sim')
+        if row['target_yaw_deg']:
+            row['true_err_yaw_deg'] = round(
+                math.degrees(abs(wrap(math.radians(float(row['target_yaw_deg'])) - tyaw))), 2)
+        lines.append(f"  {row['wp_name']:<15} {row['outcome']:<8} estimated {float(row['est_err_m']):.4f} m"
+                     f"  true {row['true_err_m']:.4f} m  localisation {row['loc_err_m']:.4f} m"
+                     f" / {row['loc_err_yaw_deg']:.2f} deg")
+    with open(path, 'w', newline='') as f:
+        writer = csv.DictWriter(f, fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f'waypoints ({path}):')
+    print('\n'.join(lines))
+
+
+def report(rec, tolerance, csv_path, waypoints_path=None):
     pairs, unmatched = pair(rec.estimates, rec.truths, tolerance)
     print(f'estimates {len(rec.estimates)}, ground truth {len(rec.truths)}, '
           f'paired {len(pairs)}, unmatched {unmatched} (tolerance {tolerance * 1e3:.0f} ms)')
@@ -132,6 +174,11 @@ def report(rec, tolerance, csv_path):
                         'true_yaw', 'pos_err_m', 'yaw_err_rad'])
             w.writerows(rows)
         print(f'wrote {len(rows)} rows to {csv_path}')
+    if waypoints_path:
+        try:
+            fill_waypoints(waypoints_path, rec.truths, tolerance)
+        except FileNotFoundError:
+            print(f'no waypoints file at {waypoints_path}')
     return bool(rows)
 
 
@@ -141,6 +188,7 @@ def main():
     parser.add_argument('--tolerance', type=float, default=0.025,
                         help='max pose/odom stamp difference for a pair, seconds')
     parser.add_argument('--csv', help='optional path for per-sample errors')
+    parser.add_argument('--waypoints', help="a localisation_test waypoints.csv to fill with truth")
     args = parser.parse_args()
     if not (math.isfinite(args.duration) and args.duration > 0):
         parser.error('--duration must be positive')
@@ -152,11 +200,15 @@ def main():
             rclpy.spin_once(rec, timeout_sec=0.1)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except Exception:
+        # Ctrl-C can invalidate the context inside spin_once; still report
+        if rclpy.ok():
+            raise
     finally:
         rec.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
-    sys.exit(0 if report(rec, args.tolerance, args.csv) else 1)
+    sys.exit(0 if report(rec, args.tolerance, args.csv, args.waypoints) else 1)
 
 
 if __name__ == '__main__':

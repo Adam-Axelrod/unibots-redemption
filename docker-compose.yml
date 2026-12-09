@@ -10,11 +10,13 @@ services:
     # container sees the change immediately.
     volumes:
       - ./ws:/ws
+      - ./scripts:/scripts:ro     # benchmark and test runners, read-only
     # The visualiser. Host networking does not work on Mac or Windows, so we map
     # the port explicitly instead -- this behaves the same everywhere.
     ports:
       - "8080:8080"
       - "8081:8081"        # square_driver's view, or lidar_viewer: one at a time
+      - "8082:8082"        # localisation_test's view
     environment:
       # Everything runs inside this one container, so keep ROS traffic on
       # localhost. Stops your nodes discovering a teammate's on the same wifi.

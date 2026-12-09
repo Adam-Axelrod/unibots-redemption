@@ -72,6 +72,27 @@ Acceptance: measure validity rate, localisation error, latency and relocalisatio
 - Compare physical wall ranges to the geometry, including ranges near walls, chassis occlusion and other robots. Keep physical motor commands separate from localisation testing until stationary checks pass.
 - Confirm no conflicting `map -> odom` TF publisher runs alongside Jack's SLAM. Integrate with his navigation only after the independent estimator has measurable reliability.
 
+## Closed-loop waypoint acceptance test (simulation done; hardware pending)
+
+`ros2 run robot_control localisation_test` drives a waypoint route on `/localisation/pose` and `/localisation/valid` alone (never `/odom`), checks `/scan` for obstacles, and logs `run.yaml`, `ticks.csv`, `waypoints.csv` and `summary.yaml` under `log/localisation_test/<run id>/`. It is a dry run by default and then has no `/cmd_vel` publisher at all; the view is `DriverView` on port 8082. Pure logic: `robot_control/waypoints.py` (route and clearance) and `robot_control/waypoint_control.py` (controller, guards, state machine).
+
+- **Route** from `arena.yaml` and `match.yaml`: start, staging (0.30 m from the home wall), four corners inset 0.30 m, return staging 0.30 m inward of the home stop, home stop 0.10 m inward of the `end` pose. The home stop is reached facing the home wall, so the summary reports `home_stop_reached` and `end_pose_reached` separately; the latter is never claimed.
+- **Turn, drive, stop.** ALIGNING commands rotation only; MOVING drives straight forward only, because any sideways component sweeps the flanks beside the rear corners, outside the ±100° lidar view. A 0.5 s zero-command pause separates them. The only move closer than 0.08 m to a wall is the straight departure away from it; a turn at the start is refused, so readiness requires the start heading within 5°.
+- **Faults latch** in every active state with a zero command published each tick until restart: invalid or stale localisation (counting a `False` that a later `True` overwrote), stale scan, pose jump, obstacle or unseen gap in the swept path, path outside the protected sector, no progress, waypoint or total time limit, another `/cmd_vel` publisher. Stopping distance uses the fastest command of the last second, the scan age and a provisional braking rate.
+- **Simulation** (`scripts/localisation_route_sim.sh`, forced `ROS_LOCALHOST_ONLY=1`, refuses `ROS_DOMAIN_ID=20`) with ground truth from the existing benchmark, which now also fills `waypoints.csv`:
+
+| Run | Outcome | True stop error | Estimate vs truth at stops | Localisation while running (RMSE / p95 / max) |
+|---|---|---|---|---|
+| ideal circuit | COMPLETE 7/7, 164 s | 3.7–4.0 cm | 0 | 0 |
+| ms200 circuit, seeds 1–3 | COMPLETE 7/7 each, 163 s | 3.5–4.1 cm | ≤ 0.7 mm, ≤ 0.02° | 1.9–2.0 mm / 3.5–3.8 mm / 12.5 mm; heading max 1.1° |
+| staging, turn test, corner1 (both profiles) | COMPLETE | 3.5–3.9 cm; turn headings 3.4–3.9° | ≤ 0.4 mm | similar |
+
+Stop errors sit at the 4 cm arrival tolerance by design: the robot stops on entering it. Maximum command 0.10 m/s and 0.30 rad/s; no invalid messages; full end pose 0.13–0.14 m and about 170° away, correctly reported as not reached.
+
+All eight injected faults (localisation node stopped, a `False` validity, a 1.6 m pose jump, simulator stopped, a second `/cmd_vel` publisher, a wall inside an enlarged braking margin, a ±30° protected sector, a 3 mm/s speed limit) ended ABORTED with the expected reason and about 85 consecutive published zero commands over the following 4 s, while valid localisation resumed. Stopping the simulator reports a stale pose first; the stale-scan reason itself is covered by unit tests. Fault injection also found that the node crashed when logging its abort (fixed).
+
+**Limitations.** Braking, delay and clearance values are provisional. The rear beyond ±100° is blind: turns check it only against the known walls. Lidar returns closer than `range_min` (0.12 m) cannot confirm the region just ahead of the front edge. Not yet tested with opponents (Phase B) or on hardware; true accuracy on the robot needs tape or camera measurements in the `true_*` columns of `waypoints.csv`.
+
 ## Evaluation protocol and provisional targets
 
 - **Scenarios:** nominal start, legal lateral extremes `±0.28 m`, intermediate offsets, inward-translated starts, small heading errors with physically collision-free positions, moving paths, increasing obstacle occlusion.

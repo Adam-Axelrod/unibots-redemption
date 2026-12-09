@@ -26,6 +26,7 @@ setup(
             'sweep_planner = robot_control.sweep_planner:main',
             'room_mapper = robot_control.room_mapper:main',
             'strafe_test = robot_control.strafe_test:main',
+            'localisation_test = robot_control.localisation_test:main',
         ],
     },
 )
