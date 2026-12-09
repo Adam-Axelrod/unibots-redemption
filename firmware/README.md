@@ -41,6 +41,11 @@ Differences from Yahboom's firmware, on purpose:
 - **It stops itself on a wheel fault.** If a wheel runs against its command or
   stalls at the power limit, all four stop until a reset, and the buzzer beeps
   once a second. A backwards encoder would otherwise run away at full power.
+- **After a reset it ignores a node that was already driving.** Until `/cmd_vel`
+  has gone 2 s without a moving command (`ARM_QUIET_MS`), moving commands are
+  dropped and the buzzer chirps briefly once a second. So pressing reset stops a
+  runaway node for good: Ctrl-C it, and the next node you start drives normally.
+  Zero commands don't count, so a node waiting for the start button is fine.
 - **The node is called `unibots_board`**, not `YB_Car_Node`.
 
 ## Layout
@@ -53,6 +58,7 @@ Differences from Yahboom's firmware, on purpose:
 | `main/wheel_ctl.c` | Speed control and fault detection. Tested on a laptop |
 | `main/ms200.c` | Lidar packet parser. Tested on a laptop |
 | `main/motors.c` | PWM, encoders, control loop, command watchdog |
+| `main/arming.c` | Ignores stale commands after a reset. Tested on a laptop |
 | `main/lidar.c`, `imu.c`, `periph.c` | The other hardware |
 | `main/main.c`, `transport.c` | micro-ROS topics and the serial link |
 
