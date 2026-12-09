@@ -16,7 +16,8 @@ LABEL=uk.unibots.sync-runs
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 HOME_DIR="$HOME/Library/Application Support/unibots-redemption"
 LOG="$HOME/Library/Logs/unibots-sync-runs.log"
-REPO="$(cd "$(dirname "$0")/.." && pwd)"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+REPO="${UNIBOTS_REPO:-$(cd "$HERE/.." && pwd)}"      # where runs are copied to
 
 if [ "$(uname)" != Darwin ]; then
     echo "This is for macOS. Elsewhere, run scripts/sync_runs.sh from cron." >&2
@@ -32,7 +33,7 @@ if [ "${1:-}" = "--uninstall" ]; then
 fi
 
 mkdir -p "$HOME_DIR" "$(dirname "$PLIST")" "$(dirname "$LOG")"
-cp "$REPO/scripts/sync_runs.sh" "$HOME_DIR/sync_runs.sh"
+cp "$HERE/sync_runs.sh" "$HOME_DIR/sync_runs.sh"
 chmod +x "$HOME_DIR/sync_runs.sh"
 
 cat > "$PLIST" <<EOF
