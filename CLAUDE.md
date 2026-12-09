@@ -204,9 +204,13 @@ The full rules are in [the rulebook](docs/unibots-rulebook-2026-27-v1.0.pdf).
 - **Publish a zero `Twist` on shutdown, and catch `ExternalShutdownException`.**
   On Ctrl-C rclpy's SIGINT handler destroys the ROS context *before* `spin()`
   returns, so the exit arrives as `ExternalShutdownException`, not
-  `KeyboardInterrupt`. Catch both, or the node exits 1 with a traceback. Guard
-  the stop and `rclpy.shutdown()` with `if rclpy.ok():`, because by then the
-  publisher's context is already invalid.
+  `KeyboardInterrupt`. Catch both, or the node exits 1 with a traceback. If the
+  Ctrl-C lands while `spin()` is setting up its next wait, rclpy raises
+  `RCLError` ("context is not valid") instead, about 1 run in 15. So also catch
+  `Exception` and re-raise it only `if rclpy.ok():`. Copy the `main()` of any
+  node in `robot_control`. Guard the stop and `rclpy.shutdown()` with
+  `if rclpy.ok():` too, because by then the publisher's context is already
+  invalid.
 
   So the zero `Twist` is belt-and-braces, not the real safety net: what actually
   stops the car after Ctrl-C is the **0.5 s command watchdog** in the simulator

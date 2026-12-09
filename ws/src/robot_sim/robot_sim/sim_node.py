@@ -206,6 +206,12 @@ def main(args=None):
         # returns, so this arrives as ExternalShutdownException rather than
         # KeyboardInterrupt -- catching only the latter exits with a traceback.
         pass
+    except Exception:
+        # Ctrl-C can also land while spin() is setting up its next wait, and then
+        # rclpy raises RCLError ("context is not valid") instead. Still a clean
+        # shutdown. Any error while ROS is still up is a real bug: let it through.
+        if rclpy.ok():
+            raise
     finally:
         node.viz.stop()
         node.destroy_node()

@@ -65,6 +65,12 @@ def main(args=None):
         # returns, so this arrives as ExternalShutdownException rather than
         # KeyboardInterrupt -- catching only the latter exits with a traceback.
         pass
+    except Exception:
+        # Ctrl-C can also land while spin() is setting up its next wait, and then
+        # rclpy raises RCLError ("context is not valid") instead. Still a clean
+        # shutdown. Any error while ROS is still up is a real bug: let it through.
+        if rclpy.ok():
+            raise
     finally:
         # Only possible if we are exiting for our own reasons -- after Ctrl-C the
         # context is already gone and the 0.5 s command watchdog in the sim and
