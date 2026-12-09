@@ -31,7 +31,17 @@ runs=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$HOST" \
     "cd $REMOTE 2>/dev/null || exit 0
      for d in run_*/; do
          [ -d \"\$d\" ] && [ ! -e \"\${d}.recording\" ] && echo \"\${d%/}\"
-     done") || { echo "$(date '+%F %T') robot not reachable"; exit 0; }
+     done" 2>/dev/null)
+reached=$?
+
+# Log only when the robot comes and goes, not every minute it is switched off.
+STATE="$DEST/.robot_reachable"
+if [ $reached -ne 0 ]; then
+    [ -e "$STATE" ] && echo "$(date '+%F %T') robot not reachable"
+    rm -f "$STATE"
+    exit 0
+fi
+[ -e "$STATE" ] || { echo "$(date '+%F %T') robot reachable"; touch "$STATE"; }
 
 new=()
 for run in $runs; do
