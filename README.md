@@ -41,6 +41,7 @@ Try the others:
 
 ```bash
 ros2 run robot_control sweep_planner  # back-and-forth coverage of the room
+ros2 run robot_control fast_sweep     # the same, at top speed (1 m/s)
 ros2 run robot_control room_mapper    # prints its guess at the room size
 ```
 

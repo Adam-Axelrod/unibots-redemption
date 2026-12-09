@@ -21,6 +21,7 @@ setup(
             # Add your own node here, then rebuild, or ros2 run will not find it.
             'square_driver = robot_control.square_driver:main',
             'sweep_planner = robot_control.sweep_planner:main',
+            'fast_sweep = robot_control.fast_sweep:main',
             'room_mapper = robot_control.room_mapper:main',
             'strafe_test = robot_control.strafe_test:main',
         ],

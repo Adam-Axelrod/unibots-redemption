@@ -3,6 +3,9 @@ ws/build/
 ws/install/
 ws/log/
 
+# ros2 bag recordings -- large, keep them out of the repo
+ws/bags/
+
 __pycache__/
 *.py[cod]
 .DS_Store
