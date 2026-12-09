@@ -233,6 +233,12 @@ def main(args=None):
     except (KeyboardInterrupt, ExternalShutdownException):
         # Ctrl-C arrives as ExternalShutdownException; see CLAUDE.md.
         pass
+    except Exception:
+        # Ctrl-C can also land while spin() is setting up its next wait, and then
+        # rclpy raises RCLError ("context is not valid") instead. Still a clean
+        # shutdown. Any error while ROS is still up is a real bug: let it through.
+        if rclpy.ok():
+            raise
     finally:
         node.stop()
         node.destroy_node()
