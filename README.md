@@ -45,6 +45,25 @@ ros2 run robot_control fast_sweep     # the same, at top speed (1 m/s)
 ros2 run robot_control room_mapper    # prints its guess at the room size
 ```
 
+### Where is it in the arena?
+
+`arena_localizer` tracks the robot's position in the arena from the lidar and
+the wheels, and `arena_viewer` shows it live at http://localhost:8082. The
+lidar can't tell the four walls apart, so it starts from a match start: against
+the middle of our wall, facing in. In the sim, with odometry that drifts like
+the real robot's:
+
+```bash
+ros2 launch robot_bringup sim.launch.py world:=mock_arena odom_noise:=0.05 odom_turn_error:=0.05
+ros2 run robot_control arena_localizer --ros-args -p arena_size:=2.0
+ros2 run robot_bringup arena_viewer
+ros2 run robot_control sweep_planner
+```
+
+The sim page (:8080) draws the estimate next to the true robot, with the error.
+`world:=unibots_arena` is the full 2.5 m arena (drop `arena_size`), and
+`busy_arena` adds three parked robots.
+
 ## Write your own
 
 1. Copy [`square_driver.py`](ws/src/robot_control/robot_control/square_driver.py)
