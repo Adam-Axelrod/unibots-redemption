@@ -11,6 +11,7 @@
 #          --stop-after NAME  --timeout S  --run-id ID  --label TEXT
 #          --start X,Y,YAW_DEG  (simulator truth only; the estimator prior is unchanged)
 #          --linger S  (keep everything running S seconds after the summary)
+#          --opponents N  --opponent-seed N  --static-opponents  (0 to 3 other robots)
 # Anything after -- is passed to localisation_test as ROS parameters, e.g.
 #   -- -p max_speed:=0.12
 #
@@ -19,6 +20,7 @@
 # It stops only the processes it started.
 
 PROFILE=ideal SEED=1 ROUTE=circuit STOP_AFTER='' TIMEOUT=400 START='' LABEL='' RUN_ID='' LINGER=0
+OPPONENTS=0 OPPONENT_SEED=1 STATIC_OPPONENTS=0
 TEST_ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -31,6 +33,9 @@ while [ $# -gt 0 ]; do
         --label) LABEL=$2; shift 2 ;;
         --run-id) RUN_ID=$2; shift 2 ;;
         --linger) LINGER=$2; shift 2 ;;
+        --opponents) OPPONENTS=$2; shift 2 ;;
+        --opponent-seed) OPPONENT_SEED=$2; shift 2 ;;
+        --static-opponents) STATIC_OPPONENTS=1; shift ;;
         --) shift; TEST_ARGS=("$@"); break ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
@@ -46,7 +51,9 @@ if [ "$ROS_DOMAIN_ID" = 20 ]; then
 fi
 source /opt/ros/humble/setup.bash
 source /ws/install/setup.bash
-RUN_ID=${RUN_ID:-$(date +%Y%m%d-%H%M%S)-$PROFILE-s$SEED-$ROUTE${STOP_AFTER:+-$STOP_AFTER}}
+OPP_TAG=''
+[ "$OPPONENTS" != 0 ] && OPP_TAG=-o$OPPONENTS$([ "$STATIC_OPPONENTS" = 1 ] && echo static)s$OPPONENT_SEED
+RUN_ID=${RUN_ID:-$(date +%Y%m%d-%H%M%S)-$PROFILE-s$SEED$OPP_TAG-$ROUTE${STOP_AFTER:+-$STOP_AFTER}}
 LOG_ROOT=/ws/log/localisation_test
 OUT=$LOG_ROOT/$RUN_ID
 mkdir -p "$OUT"
@@ -72,8 +79,10 @@ if [ -n "$START" ]; then
     IFS=, read -r SX SY SYAW <<< "$START"
     START_ARGS=(start_x_m:="$SX" start_y_m:="$SY" start_yaw_deg:="$SYAW")
 fi
+OPP_ARGS=(opponent_count:="$OPPONENTS" opponent_seed:="$OPPONENT_SEED")
+[ "$STATIC_OPPONENTS" = 1 ] && OPP_ARGS+=(opponent_max_speed_m_s:=0.0 opponent_max_turn_deg_s:=0.0)
 start sim ros2 launch robot_bringup sim.launch.py world:=competition_arena \
-    lidar_profile:="$PROFILE" lidar_seed:="$SEED" "${START_ARGS[@]}"
+    lidar_profile:="$PROFILE" lidar_seed:="$SEED" "${START_ARGS[@]}" "${OPP_ARGS[@]}"
 
 for _ in $(seq 60); do
     timeout 2 ros2 topic echo --once /odom > /dev/null 2>&1 && break
@@ -82,7 +91,8 @@ done
 
 # Truth is recorded from before localisation starts until the run has finished
 start benchmark python3 /scripts/benchmark_localisation.py --duration 100000 \
-    --csv "$OUT/localisation_errors.csv" --waypoints "$OUT/waypoints.csv"
+    --csv "$OUT/localisation_errors.csv" --scans-csv "$OUT/localisation_scans.csv" \
+    --waypoints "$OUT/waypoints.csv"
 start localisation ros2 run localisation localisation_node
 OPTIONAL=()
 [ -n "$STOP_AFTER" ] && OPTIONAL+=(-p stop_after:="$STOP_AFTER")

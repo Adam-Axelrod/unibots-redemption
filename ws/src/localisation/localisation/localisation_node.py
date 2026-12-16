@@ -2,25 +2,21 @@
 # ws/src/localisation/localisation/localisation_node.py
 
 import math
+import time
 
 import rclpy
-import yaml
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Bool
 
-from localisation.frames import get_config_path, load_arena_frame, load_match_config, match_pose
-from localisation.scan_matcher import match_scan, preprocess_scan
-from localisation.sensors import lidar_mount, load_sensor_config
-
-
-# Load the scan matching configuration from the installed ROS package
-def load_localisation_config():
-    with get_config_path('localisation.yaml').open(encoding='utf-8') as stream:
-        return yaml.safe_load(stream)
+from localisation.frames import load_arena_frame, load_match_config, match_pose
+from localisation.sensors import load_sensor_config
+from localisation.tracking import load_localisation_config, localise_scan, tracking_setup
 
 
 # Convert configured planar uncertainty into a ROS covariance matrix
@@ -61,47 +57,23 @@ class LocalisationNode(Node):
         self.config = load_localisation_config()
         self.match = load_match_config()
 
-        self.walls = self.arena.wall_segments()
+        # The prior comes from match.yaml only, never from simulator truth
+        self.setup = tracking_setup(self.arena, self.sensors, self.config, self.match)
+        self.walls = self.setup.walls
+        self.initial_pose = self.setup.initial_pose
+        self.initial_seeds = list(self.setup.initial_seeds)
 
         lidar = self.sensors['lidar']
-        translation, rotation = lidar_mount(self.sensors)
-
-        self.lidar_translation = translation
-        self.lidar_yaw = rotation[2]
         self.lidar_frame = lidar['frame_id']
-        self.usable_sector = lidar['usable_sector_deg']
 
         self.footprint = tuple(
             float(v)
             for v in self.sensors['robot']['footprint_m']
         )
 
-        # The prior comes from match.yaml only, never from simulator truth
-        self.initial_pose = match_pose(
-            self.arena, self.footprint[0], self.match, 'start'
-        )
         self.home_target = match_pose(
             self.arena, self.footprint[0], self.match, 'end'
         )
-
-        # Initial guesses cover the permitted lateral starting positions
-        forward, _, heading = self.arena.pose_to_arena(
-            *self.initial_pose
-        )
-
-        lateral_min, lateral_max = self.arena.start_lateral_bounds(
-            self.footprint[1]
-        )
-
-        self.initial_seeds = [
-            self.arena.pose_to_map(forward, lateral, heading)
-            for lateral in (
-                lateral_min,
-                lateral_min / 2.0,
-                lateral_max / 2.0,
-                lateral_max,
-            )
-        ]
 
         self.previous_pose = None
         self.last_validity = None
@@ -121,6 +93,13 @@ class LocalisationNode(Node):
         self.valid_pub = self.create_publisher(
             Bool,
             '/localisation/valid',
+            10,
+        )
+
+        # Per-scan evidence, stamped with the scan, for benchmarking and debugging
+        self.diagnostics_pub = self.create_publisher(
+            DiagnosticArray,
+            '/localisation/diagnostics',
             10,
         )
 
@@ -158,44 +137,37 @@ class LocalisationNode(Node):
 
     # Process each LiDAR scan and estimate the robot's map pose
     def on_scan(self, scan):
+        received = self.get_clock().now()
+        started = time.perf_counter()
+        initialising = self.previous_pose is None
+
         if scan.header.frame_id.lstrip('/') != self.lidar_frame:
-            self.publish_validity(
-                False,
-                f'unexpected scan frame {scan.header.frame_id}',
-            )
+            reason = f'unexpected scan frame {scan.header.frame_id}'
+            self.publish_validity(False, reason)
+            self.publish_diagnostics(scan.header.stamp, received, started,
+                                     initialising, reason)
             return
 
         try:
-            points = preprocess_scan(
-                ranges=scan.ranges,
-                angle_min=scan.angle_min,
-                angle_increment=scan.angle_increment,
-                lidar_translation_m=self.lidar_translation,
-                lidar_yaw_rad=self.lidar_yaw,
-                usable_sector_deg=self.usable_sector,
-                range_min=scan.range_min,
-                range_max=scan.range_max,
-            )
-
             # Use the home-wall prior only until the first valid match
-            if self.previous_pose is None:
-                initial_pose = self.initial_pose
-                alternate_poses = self.initial_seeds
-            else:
-                initial_pose = self.previous_pose
-                alternate_poses = ()
-
-            result = match_scan(
-                points=points,
-                initial_pose=initial_pose,
-                walls=self.walls,
-                config=self.config,
-                alternate_initial_poses=alternate_poses,
+            result, point_count = localise_scan(
+                self.setup,
+                self.previous_pose,
+                scan.ranges,
+                scan.angle_min,
+                scan.angle_increment,
+                scan.range_min,
+                scan.range_max,
             )
 
         except (ValueError, TypeError, ArithmeticError) as error:
             self.publish_validity(False, str(error))
+            self.publish_diagnostics(scan.header.stamp, received, started,
+                                     initialising, str(error))
             return
+
+        self.publish_diagnostics(scan.header.stamp, received, started,
+                                 initialising, result.reason, result, point_count)
 
         if not result.valid:
             self.publish_validity(False, result.reason)
@@ -209,6 +181,49 @@ class LocalisationNode(Node):
         )
 
         self.publish_validity(True)
+
+    # Publish the scan's outcome, valid or not, stamped with the scan it came from
+    def publish_diagnostics(self, stamp, received, started, initialising, reason,
+                            result=None, point_count=0):
+        processing_ms = (time.perf_counter() - started) * 1e3
+        scan_age_ms = (received - Time.from_msg(stamp)).nanoseconds * 1e-6
+
+        status = DiagnosticStatus()
+        status.name = 'localisation'
+        status.hardware_id = self.lidar_frame
+        status.message = reason
+        values = {
+            'processing_ms': f'{processing_ms:.3f}',
+            'scan_age_ms': f'{scan_age_ms:.3f}',
+            'initialising': str(initialising),
+            'point_count': str(point_count),
+        }
+
+        if result is None:
+            status.level = DiagnosticStatus.ERROR
+            values['valid'] = 'False'
+        else:
+            status.level = DiagnosticStatus.OK if result.valid else DiagnosticStatus.WARN
+            x, y, yaw = result.pose
+            values.update({
+                'valid': str(result.valid),
+                'candidate_x_m': f'{x:.6f}',
+                'candidate_y_m': f'{y:.6f}',
+                'candidate_yaw_deg': f'{math.degrees(yaw):.4f}',
+                'rms_error_m': f'{result.rms_error_m:.6f}',
+                'inlier_count': str(result.inlier_count),
+                'iterations': str(result.iterations),
+            })
+            for wall, count in result.wall_inliers.items():
+                values[f'inliers_{wall}'] = str(count)
+
+        status.values = [KeyValue(key=k, value=v) for k, v in values.items()]
+
+        message = DiagnosticArray()
+        message.header.stamp = stamp
+        message.header.frame_id = self.arena.frame_id
+        message.status = [status]
+        self.diagnostics_pub.publish(message)
 
     # Publish the estimated x, y and yaw in the fixed map frame
     def publish_pose(self, pose, stamp):

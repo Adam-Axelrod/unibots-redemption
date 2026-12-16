@@ -7,6 +7,9 @@ against the simulator runs unchanged on the real car:
     subscribes  /cmd_vel   geometry_msgs/Twist     (your commands)
     publishes   /scan      sensor_msgs/LaserScan   (simulated lidar)
     publishes   /odom      nav_msgs/Odometry       (where the robot thinks it is)
+    publishes   /sim/ground_truth  nav_msgs/Odometry  (simulation only: the true
+                                   pose in the map frame, for scoring; no
+                                   robot node may use it)
     broadcasts  odom -> base_footprint TF
 
 There is no physics engine. The robot is a square footprint that integrates the
@@ -155,6 +158,8 @@ class SimNode(Node):
         self.create_subscription(Twist, 'cmd_vel', self.on_cmd_vel, 10)
         self.scan_pub = self.create_publisher(LaserScan, 'scan', 10)
         self.odom_pub = self.create_publisher(Odometry, 'odom', 10)
+        # The true pose, kept separate from /odom so /odom may one day drift
+        self.truth_pub = self.create_publisher(Odometry, '/sim/ground_truth', 50)
         self.tf_broadcaster = TransformBroadcaster(self)
 
         # --- browser visualiser ---
@@ -231,6 +236,8 @@ class SimNode(Node):
 
     def step(self):
         self._browser_override()
+        # One stamp per step: truth at a scan's stamp is the latest truth at or before it
+        stamp = self.get_clock().now().to_msg()
 
         # Safety: if nobody is commanding us, stop. The real robot does this too.
         age = (self.get_clock().now() - self.last_cmd_time).nanoseconds / 1e9
@@ -246,6 +253,10 @@ class SimNode(Node):
         bodies = [(o.pose, self.opponent_config.footprint_m) for o in self.opponents]
         if motion_collides((self.x, self.y, self.theta), (nx, ny, nt),
                            self.footprint, self.segments, bodies=bodies):
+            if not self.collided:
+                self.get_logger().warning(
+                    f'collision: move refused at x={self.x:.3f} y={self.y:.3f} '
+                    f'(a wall or an opponent is in the way)')
             self.collided = True
         else:
             self.x, self.y, self.theta = nx, ny, nt
@@ -262,8 +273,9 @@ class SimNode(Node):
                 self.trail.pop(0)
 
         if self.scan_in_step:
-            self.publish_scan()
-        self.publish_odom()
+            self.publish_scan(stamp)
+        self.publish_odom(stamp)
+        self.publish_ground_truth(stamp)
         lidar = self._lidar_pose()
         self.viz.update({
             'x': self.x, 'y': self.y, 'theta': self.theta,
@@ -287,10 +299,10 @@ class SimNode(Node):
                                 self.lidar_offset, self.lidar_yaw)
 
     # A snapshot scan from the current pose: no rotation during the sweep yet.
-    def publish_scan(self):
+    def publish_scan(self, stamp=None):
         model = self.scan_model
         scan = LaserScan()
-        scan.header.stamp = self.get_clock().now().to_msg()
+        scan.header.stamp = stamp or self.get_clock().now().to_msg()
         scan.header.frame_id = self.lidar_frame
         scan.angle_min = -math.pi
         scan.angle_increment = 2.0 * math.pi / model.beams
@@ -309,13 +321,11 @@ class SimNode(Node):
         scan.ranges = self.ranges
         self.scan_pub.publish(scan)
 
-    def publish_odom(self):
-        now = self.get_clock().now().to_msg()
+    def _odometry(self, stamp, frame_id):
         qx, qy, qz, qw = yaw_to_quaternion(self.theta)
-
         odom = Odometry()
-        odom.header.stamp = now
-        odom.header.frame_id = 'odom'
+        odom.header.stamp = stamp
+        odom.header.frame_id = frame_id
         odom.child_frame_id = 'base_footprint'
         odom.pose.pose.position.x = self.x
         odom.pose.pose.position.y = self.y
@@ -326,7 +336,20 @@ class SimNode(Node):
         odom.twist.twist.linear.x = self.vx
         odom.twist.twist.linear.y = self.vy
         odom.twist.twist.angular.z = self.wz
-        self.odom_pub.publish(odom)
+        return odom
+
+    # The simulator's world frame is the map frame: the arena centre in competition_arena
+    # Its twist is the commanded velocity, or zero while a collision blocks the move.
+    def publish_ground_truth(self, stamp):
+        truth = self._odometry(stamp, 'map')
+        if self.collided:
+            truth.twist.twist.linear.x = truth.twist.twist.linear.y = 0.0
+            truth.twist.twist.angular.z = 0.0
+        self.truth_pub.publish(truth)
+
+    def publish_odom(self, now):
+        qx, qy, qz, qw = yaw_to_quaternion(self.theta)
+        self.odom_pub.publish(self._odometry(now, 'odom'))
 
         tf = TransformStamped()
         tf.header.stamp = now

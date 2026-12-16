@@ -8,9 +8,11 @@ import pytest
 import rclpy
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from sensor_msgs.msg import LaserScan
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
 from std_msgs.msg import Bool
 
 from localisation import localisation_node as node_module
+from localisation import tracking as tracking_module
 from localisation.localisation_node import LocalisationNode, pose_covariance
 from localisation.scan_matcher import ScanMatchResult
 
@@ -172,7 +174,7 @@ def test_first_scan_initialisation(node_harness, monkeypatch):
         return _make_result()
 
     monkeypatch.setattr(
-        node_module,
+        tracking_module,
         'match_scan',
         fake_match_scan,
     )
@@ -198,7 +200,7 @@ def test_lidar_preprocessing(node_harness, monkeypatch):
         return _make_result()
 
     monkeypatch.setattr(
-        node_module,
+        tracking_module,
         'match_scan',
         fake_match_scan,
     )
@@ -223,7 +225,7 @@ def test_valid_pose_published(node_harness, monkeypatch):
     node, publishers, _ = node_harness
 
     monkeypatch.setattr(
-        node_module,
+        tracking_module,
         'match_scan',
         lambda **kwargs: _make_result(),
     )
@@ -302,7 +304,7 @@ def test_previous_pose_reused(node_harness, monkeypatch):
         return _make_result()
 
     monkeypatch.setattr(
-        node_module,
+        tracking_module,
         'match_scan',
         fake_match_scan,
     )
@@ -323,7 +325,7 @@ def test_failed_match(node_harness, monkeypatch):
     node, publishers, _ = node_harness
 
     monkeypatch.setattr(
-        node_module,
+        tracking_module,
         'match_scan',
         lambda **kwargs: _make_result(
             valid=False,
@@ -361,7 +363,7 @@ def test_last_valid_pose_retained(node_harness, monkeypatch):
         return next(results)
 
     monkeypatch.setattr(
-        node_module,
+        tracking_module,
         'match_scan',
         fake_match_scan,
     )
@@ -390,7 +392,7 @@ def test_incorrect_scan_frame(node_harness, monkeypatch):
 
     matcher = Mock()
     monkeypatch.setattr(
-        node_module,
+        tracking_module,
         'match_scan',
         matcher,
     )
@@ -416,7 +418,7 @@ def test_scan_frame_with_slash(node_harness, monkeypatch):
     matcher = Mock(return_value=_make_result())
 
     monkeypatch.setattr(
-        node_module,
+        tracking_module,
         'match_scan',
         matcher,
     )
@@ -433,7 +435,7 @@ def test_invalid_scan_metadata(node_harness, monkeypatch):
 
     matcher = Mock()
     monkeypatch.setattr(
-        node_module,
+        tracking_module,
         'match_scan',
         matcher,
     )
@@ -469,7 +471,7 @@ def test_invalid_ranges(node_harness, monkeypatch):
         )
 
     monkeypatch.setattr(
-        node_module,
+        tracking_module,
         'match_scan',
         fake_match_scan,
     )
@@ -504,7 +506,7 @@ def test_matching_exception(node_harness, monkeypatch, error):
         raise error
 
     monkeypatch.setattr(
-        node_module,
+        tracking_module,
         'match_scan',
         failing_matcher,
     )
@@ -533,7 +535,7 @@ def test_validity_sequence(node_harness, monkeypatch):
     ])
 
     monkeypatch.setattr(
-        node_module,
+        tracking_module,
         'match_scan',
         lambda **kwargs: next(results),
     )
@@ -566,3 +568,67 @@ def test_prior_ignores_simulator_start_override(node_harness):
             node.arena, node.footprint[0], node_module.load_match_config(), 'start'
         )
     )
+
+
+def _diagnostics(publishers):
+    publisher = publishers['/localisation/diagnostics'][1]
+    publisher.publish.assert_called_once()
+    message = publisher.publish.call_args.args[0]
+    assert isinstance(message, DiagnosticArray)
+    status = message.status[0]
+    return message, status, {kv.key: kv.value for kv in status.values}
+
+
+# Every scan's outcome is published, stamped with that scan, including the candidate pose
+@pytest.mark.parametrize('valid, level', [
+    (True, DiagnosticStatus.OK), (False, DiagnosticStatus.WARN)])
+def test_diagnostics_per_scan(node_harness, monkeypatch, valid, level):
+    node, publishers, _ = node_harness
+    monkeypatch.setattr(tracking_module, 'match_scan',
+                        lambda **kwargs: _make_result(valid=valid, reason='why'))
+
+    assert publishers['/localisation/diagnostics'][0] is DiagnosticArray
+
+    scan = _make_scan()
+    node.on_scan(scan)
+    message, status, values = _diagnostics(publishers)
+
+    assert message.header.stamp == scan.header.stamp
+    assert message.header.frame_id == 'map'
+    assert status.level == level
+    assert status.message == 'why'
+    assert values['valid'] == str(valid)
+    assert values['initialising'] == 'True'
+    assert float(values['candidate_x_m']) == pytest.approx(ESTIMATED_POSE[0])
+    assert float(values['candidate_y_m']) == pytest.approx(ESTIMATED_POSE[1])
+    assert float(values['candidate_yaw_deg']) == pytest.approx(87.0)
+    assert int(values['inliers_opposite']) == (40 if valid else 0)
+    assert 0 < int(values['point_count']) < 360
+    assert float(values['processing_ms']) >= 0.0
+    assert 'scan_age_ms' in values
+
+
+# Errors are reported as such, with no candidate pose
+def test_diagnostics_on_error(node_harness, monkeypatch):
+    node, publishers, _ = node_harness
+    monkeypatch.setattr(tracking_module, 'match_scan', Mock(side_effect=ValueError('bad')))
+
+    node.on_scan(_make_scan())
+    _, status, values = _diagnostics(publishers)
+
+    assert status.level == DiagnosticStatus.ERROR
+    assert status.message == 'bad'
+    assert values['valid'] == 'False'
+    assert 'candidate_x_m' not in values
+
+
+# After a valid scan, the next one is tracking rather than initialising
+def test_diagnostics_tracking_flag(node_harness, monkeypatch):
+    node, publishers, _ = node_harness
+    monkeypatch.setattr(tracking_module, 'match_scan', lambda **kwargs: _make_result())
+
+    node.on_scan(_make_scan())
+    node.on_scan(_make_scan())
+    message = publishers['/localisation/diagnostics'][1].publish.call_args.args[0]
+
+    assert {kv.key: kv.value for kv in message.status[0].values}['initialising'] == 'False'
