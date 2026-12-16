@@ -22,6 +22,7 @@
 #include <std_msgs/msg/int32.h>
 #include <std_msgs/msg/u_int16.h>
 
+#include "arming.h"
 #include "config.h"
 #include "imu.h"
 #include "lidar.h"
@@ -47,6 +48,7 @@ static std_msgs__msg__Int32 msg_s1, msg_s2;
 static float scan_ranges[MS200_BINS];
 static float odom_x, odom_y, odom_heading;
 static int64_t last_odom_us;
+static arming_t arming;   // Ignore stale commands after a reset: arming.h
 
 // A dropped sensor message is harmless: the next one is along shortly.
 static void publish(rcl_publisher_t *pub, const void *msg)
@@ -73,6 +75,8 @@ static void on_cmd(const void *msg)
 {
     const geometry_msgs__msg__Twist *m = msg;
     twist_t cmd = {(float)m->linear.x, (float)m->linear.y, (float)m->angular.z};
+    bool moving = cmd.vx != 0.0f || cmd.vy != 0.0f || cmd.wz != 0.0f;
+    if (!arming_check(&arming, esp_timer_get_time(), moving)) return;
     motors_command(&cmd);
 }
 
@@ -142,8 +146,10 @@ static void battery_timer(rcl_timer_t *timer, int64_t last)
     msg_battery.data = (uint16_t)(volts * 10.0f + 0.5f);
     publish(&pub_battery, &msg_battery);
 
-    // Alarm once a second, and also when a wheel has faulted.
+    // Alarm once a second, and also when a wheel has faulted. A short chirp means
+    // moving commands are being ignored after a reset: stop the node sending them.
     if ((volts > 1.0f && volts < LOW_BATTERY_V) || motors_faulted()) buzzer_command(200);
+    else if (arming_refusing(&arming, esp_timer_get_time())) buzzer_command(30);
     led_toggle();
 }
 
@@ -221,6 +227,7 @@ static void ros_task(void *arg)
 
     rmw_uros_sync_session(1000);
     last_odom_us = esp_timer_get_time();
+    arming_start(&arming, last_odom_us, ARM_QUIET_MS * 1000LL);
 
     // If the agent goes away, restart and wait for it to come back.
     int64_t next_ping = esp_timer_get_time() + 2000000;

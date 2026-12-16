@@ -29,14 +29,20 @@ from robot_control.util import yaw_from_quaternion, angle_diff
 
 class SweepPlanner(Node):
 
-    def __init__(self):
-        super().__init__('sweep_planner')
+    # Parameter defaults. A subclass (see fast_sweep.py) overrides these.
+    DEFAULTS = {
+        'speed': 0.25,          # m/s along a lane
+        'turn_speed': 0.8,      # rad/s
+        'lane_width': 0.4,      # m between lanes
+        'wall_margin': 0.35,    # stop this far off a wall
+        'front_arc': 0.35,      # rad, width of "ahead"
+    }
 
-        self.declare_parameter('speed', 0.25)          # m/s along a lane
-        self.declare_parameter('turn_speed', 0.8)      # rad/s
-        self.declare_parameter('lane_width', 0.4)      # m between lanes
-        self.declare_parameter('wall_margin', 0.35)    # stop this far off a wall
-        self.declare_parameter('front_arc', 0.35)      # rad, width of "ahead"
+    def __init__(self, node_name='sweep_planner'):
+        super().__init__(node_name)
+
+        for name, value in self.DEFAULTS.items():
+            self.declare_parameter(name, value)
 
         self.speed = self.get_parameter('speed').value
         self.turn_speed = self.get_parameter('turn_speed').value
@@ -103,7 +109,7 @@ class SweepPlanner(Node):
         if self.state == 'lane':
             # Drive down the lane until a wall shows up ahead.
             if self.front > self.wall_margin:
-                cmd.linear.x = self.speed
+                cmd.linear.x = self._forward_speed()
             else:
                 self.lanes_done += 1
                 self.get_logger().info(f'wall reached, lane {self.lanes_done} done')
@@ -119,7 +125,7 @@ class SweepPlanner(Node):
             # Sidestep by one lane width, then turn to face back down the room.
             moved = math.hypot(x - self.anchor[0], y - self.anchor[1])
             if moved < self.lane_width and self.front > self.wall_margin:
-                cmd.linear.x = self.speed
+                cmd.linear.x = self._forward_speed()
             else:
                 self._begin_turn(yaw)
                 self.state = 'turn_b'
@@ -135,11 +141,19 @@ class SweepPlanner(Node):
     def _begin_turn(self, yaw):
         self.target_yaw = yaw + self.turn_sign * math.pi / 2.0
 
+    def _forward_speed(self):
+        """How fast to drive forward right now. A subclass may slow near walls."""
+        return self.speed
+
+    def _turn_rate(self, error):
+        """How fast to turn, given how far there is still to go (rad)."""
+        return self.turn_speed
+
     def _turning(self, yaw, cmd):
         """Drive the turn; return True once we are pointing the right way."""
         error = angle_diff(self.target_yaw, yaw)
         if abs(error) > 0.03:
-            cmd.angular.z = self.turn_speed * (1.0 if error > 0 else -1.0)
+            cmd.angular.z = self._turn_rate(error) * (1.0 if error > 0 else -1.0)
             return False
         return True
 
@@ -154,6 +168,12 @@ def main(args=None):
         # returns, so this arrives as ExternalShutdownException rather than
         # KeyboardInterrupt -- catching only the latter exits with a traceback.
         pass
+    except Exception:
+        # Ctrl-C can also land while spin() is setting up its next wait, and then
+        # rclpy raises RCLError ("context is not valid") instead. Still a clean
+        # shutdown. Any error while ROS is still up is a real bug: let it through.
+        if rclpy.ok():
+            raise
     finally:
         # Only possible if we are exiting for our own reasons -- after Ctrl-C the
         # context is already gone and the 0.5 s command watchdog in the sim and

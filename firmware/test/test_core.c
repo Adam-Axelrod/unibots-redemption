@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include "arming.h"
 #include "mecanum.h"
 #include "ms200.h"
 #include "wheel_ctl.h"
@@ -173,6 +174,47 @@ static void test_angles_match_laserscan(void)
     assert(d[180] != 0 && d[175] != 0);
 }
 
+#define MS 1000LL   // arming works in microseconds
+
+static void test_node_left_running_stays_stopped(void)
+{
+    // The sweep kept publishing at 20 Hz through a reset: never obey it.
+    arming_t a;
+    arming_start(&a, 0, 2000 * MS);
+    for (int64_t t = 100 * MS; t < 60000 * MS; t += 50 * MS) assert(!arming_check(&a, t, true));
+    assert(arming_refusing(&a, 60000 * MS));
+    // An odd zero command in the stream (end of a turn) does not arm it either.
+    assert(arming_check(&a, 60050 * MS, false));
+    assert(!arming_check(&a, 60100 * MS, true));
+}
+
+static void test_fresh_node_drives(void)
+{
+    arming_t a;
+    arming_start(&a, 0, 2000 * MS);
+    assert(arming_check(&a, 5000 * MS, true));                   // started later
+    assert(arming_check(&a, 5050 * MS, true));                   // and keeps going
+    assert(!arming_refusing(&a, 5050 * MS));
+}
+
+static void test_stopping_the_old_node_then_starting_a_new_one(void)
+{
+    arming_t a;
+    arming_start(&a, 0, 2000 * MS);
+    for (int64_t t = 100 * MS; t <= 3000 * MS; t += 50 * MS) arming_check(&a, t, true);
+    assert(!arming_check(&a, 4900 * MS, true));                  // 1.9 s gap: too soon
+    assert(arming_check(&a, 6900 * MS, true));                   // 2.0 s gap: armed
+    assert(!arming_refusing(&a, 8000 * MS));                     // and the chirp stops
+}
+
+static void test_zero_commands_while_waiting_for_the_button(void)
+{
+    arming_t a;
+    arming_start(&a, 0, 2000 * MS);
+    for (int64_t t = 0; t < 10000 * MS; t += 50 * MS) assert(arming_check(&a, t, false));
+    assert(arming_check(&a, 10000 * MS, true));                  // button pressed
+}
+
 int main(void)
 {
     test_wheel_patterns();
@@ -185,6 +227,10 @@ int main(void)
     test_crc_matches_oradar_table();
     test_parser();
     test_angles_match_laserscan();
+    test_node_left_running_stays_stopped();
+    test_fresh_node_drives();
+    test_stopping_the_old_node_then_starting_a_new_one();
+    test_zero_commands_while_waiting_for_the_button();
     puts("all firmware tests passed");
     return 0;
 }

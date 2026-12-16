@@ -21,6 +21,7 @@
 
 // ---- Safety ---------------------------------------------------------------
 #define CMD_TIMEOUT_MS       500      // Stop if /cmd_vel goes quiet
+#define ARM_QUIET_MS         2000     // After a reset, no moving commands for this long before obeying any
 #define RUNAWAY_PULSES       400      // Pulses the wrong way before we give up
 #define STALL_MS             2000     // At the PWM limit with no movement
 #define LOW_BATTERY_V        6.4f     // Yahboom's cut-off is 5.6 V

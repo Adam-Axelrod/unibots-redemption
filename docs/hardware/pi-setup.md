@@ -194,7 +194,9 @@ Without cutting power, from gentlest to bluntest:
 3. **Ctrl-C the micro-ROS agent** (terminal 1). Nothing reaches the board, so
    the motors stop within 0.5 s whatever is running.
 4. **Press the board's reset button.** Restarts only the ESP32: the motors stop
-   at once. Restart the agent afterwards.
+   at once, and they stay stopped. A node still sending `/cmd_vel` is ignored
+   (the buzzer chirps once a second) until it is stopped for 2 s, so Ctrl-C it.
+   Restart the agent afterwards.
 
 ## Switching off
 
