@@ -1,56 +1,49 @@
-# Fixed-map localisation plan — `feature/localisation`
+# Robust fixed-map LiDAR localisation — `feature/localisation`
 
-## Objective
+## 1. Objective and scope
 
-Estimate the robot's global planar pose `(x, y, yaw)` in the known 2.500 m × 2.500 m Unibots arena from `/scan`, without using simulated ground truth or wheel odometry as an estimator input. Start with stationary initialisation; then maintain reliable estimates while moving in the presence of three other robots that occlude the arena walls. Keep the design open to future odometry/IMU prediction without implementing fusion now.
+Estimate the robot's planar pose `(x, y, yaw)` in the known 2.500 m × 2.500 m arena from `/scan` alone, then keep it reliable while moving among three other robots that occlude the walls. Wheel odometry, the IMU and simulator truth are never estimator inputs. Keep motion prediction separable so odometry or IMU could be added later, without implementing fusion now.
 
-## Current conventions and status
+Out of scope: SLAM or map learning, changes to Jack's or Adam's navigation code, and using `/odom` as an estimator input.
 
-- The map origin is the arena centre. `arena.yaml` sets `forward_axis: y` and `forward_sign: +1`; the home wall is at `y = -1.25 m`, with forward into the arena along `+y`.
-- `sensors.yaml` sets our footprint to `0.200 × 0.200 m`. Its LiDAR mounting relative to `base_footprint` is `(0.020, 0, 0.144) m` and yaw `0°`, following upstream `main`'s forward-facing mount (provisional position; yaw still to be confirmed on hardware with `lidar_viewer`). The simulator, `lidar_tf.py`, both launch files and localisation preprocessing all read this one file.
-- Our current nominal start is `(0, -1.15, +90°)` in map coordinates: centred at the home wall, rear edge touching. `match.yaml` holds separate `start` (estimator prior) and `end` (return-home target) offsets relative to this nominal pose; `frames.match_pose()` resolves both, and both are currently `(0, -1.15, +90°)`. The node exposes the target as `home_target`; nothing navigates to it yet.
-- `frames.py` supplies the fixed walls. `scan_matcher.py` performs robust point-to-wall optimisation; `localisation_node.py` subscribes to `/scan` and publishes `/localisation/pose` and `/localisation/valid`. It does **not** subscribe to `/odom`, fuse an IMU, or publish `map -> odom`.
-- Square-footprint collision checking and a LiDAR raycaster with the shared mounting are implemented in `robot_sim`.
-- The simulator has two LiDAR profiles (Milestone B): `ideal`, the unchanged default, and `ms200`, which approximates our board's `/scan`. Physics and scan rates are independent.
-- Upstream `main` (own strafing firmware, `lidar_viewer`) is merged.
-- Milestone A is complete: six ideal-simulation start-pose benchmarks (nominal, ±0.20 m, +0.28 m, two heading/inward offsets) recovered truth to below 1e-6 m and 1e-5° from the unchanged nominal prior. Rerun at 0° LiDAR yaw for nominal, +0.20 m and the combined offset with the same result. These scans are noise-free; noise, dropouts, occlusions and moving opponents remain untested.
-- Earlier checks: 40 passing localisation tests; a live stationary 20 Hz run returned 160/160 valid estimates and zero error against `/odom` at the nominal start. This verifies wiring and geometry, **not** convergence from an unknown pose. `/odom` currently equals simulator truth.
+## 2. Coordinate, sensor and configuration conventions
 
-## Key design choices
+- The map origin is the arena centre. `arena.yaml` sets `forward_axis: y`, `forward_sign: +1`; the home wall is at `y = -1.25 m`.
+- `sensors.yaml` is the single source for our `0.200 × 0.200 m` footprint and the LiDAR mounting `(0.020, 0, 0.144) m`, yaw `0°` (provisional; confirm with `lidar_viewer`). The simulator, `lidar_tf.py`, both launch files and the estimator read it.
+- The nominal start is `(0, -1.15, +90°)`. `match.yaml` holds the estimator prior (`start`) and the return target (`end`), both resolved by `frames.match_pose()`.
+- `robot_sim/config/ms200.yaml` is the realistic LiDAR profile; `ideal` is `sim_node`'s defaults.
 
-1. **Known map, not SLAM.** Arena wall positions remain fixed; only the robot pose is estimated. Do not give the optimiser dynamic robot locations or simulator truth.
-2. **Prior versus truth.** Initialise the estimator from the configured home-wall assumption, not the simulator's actual overridden starting pose. Later connect `match.yaml` to the prior while keeping test truth independently configurable.
-3. **Walls provide geometric evidence.** For candidate pose `q`, a beam has predicted wall range `r_wall(q, beam)`. An observed range much shorter than this is *potentially occluded*; it should not be forced onto a wall. A return significantly longer than the predicted wall range is inconsistent with the candidate map pose, except for measurement error, missed returns or wall-model errors. Use tolerances and distinguish missing returns from measured ones.
-4. **Never filter by a universal near-range cutoff.** True walls can be close when the robot drives near them; classify relative to predicted wall distance. Require enough geometrically independent wall support to avoid an 'everything is occluded' solution.
-5. **Pure geometry separated from ROS.** Preserve the standalone matcher and LiDAR/raycast functions. ROS nodes orchestrate messages; benchmarking reads ground truth only on a separate evaluation path.
-6. **Frequency is measured.** The board publishes `/scan` at about 12.5 Hz (80 ms); the ideal simulator profile uses 20 Hz. Match each new scan if processing can keep up, and measure calculation latency, scan age and dropped/stale messages under motion. Avoid accumulating a backlog of outdated scans.
-7. **No IMU fusion in this phase.** Keep motion prediction logically separate from scan measurement updates, so a future odometry/IMU predictor can be inserted without rewriting the matcher. Do not introduce unused prediction-framework scaffolding.
+## 3. Architecture and information boundaries
 
-## Milestone A — Reproducible unknown-pose evaluation (done)
+```
+                 robot_sim (simulation only)                        localisation
+ /cmd_vel ──► sim_node ── dynamics.py: our robot, opponents ──┐
+                 │        lidar.py: raycast walls + opponents  │
+                 ├── /scan ─────────────────────────────────────┼──► localisation_node ── tracking.py ── scan_matcher.py
+                 ├── /odom (= truth for now; may drift later)   │        ├── /localisation/pose, /localisation/valid
+                 └── /sim/ground_truth ── scoring only ─────────┘        └── /localisation/diagnostics (per scan)
+                                                │                                    │
+                     scripts/benchmark_localisation.py live ◄────────────────────────┘
+                     scripts/benchmark_localisation.py offline: dynamics + lidar + tracking, no ROS graph
+```
 
-Make **four immediate code changes**:
+- The estimator knows the walls only. Opponent poses and `/sim/ground_truth` reach the browser and the benchmark, never the estimator or any robot node.
+- `tracking.py` holds the node's per-scan logic (prior until the first valid match, then the last accepted pose), so the offline benchmark runs exactly the node's estimator.
+- The offline benchmark uses truth for scoring and for an evaluation-only *observable* label (§ Benchmark methodology).
 
-1. `ws/src/robot_sim/robot_sim/sim_node.py`: support an optional, explicit simulator-only starting-pose override (map `x`, `y`, yaw in degrees). If omitted, retain `world['start']` from the current config-derived nominal pose. Validate finite values and reject a starting footprint penetrating walls; ensure no truth is passed to the estimator.
-2. `ws/src/robot_bringup/launch/sim.launch.py`: expose/forward the override to the simulator without breaking other worlds, drive options, TF publishers or the normal launch path. Use unambiguous units and an omitted/default setting that truly means 'use world start'.
-3. `ws/src/robot_sim/test/test_sim_motion.py`: test the default, lateral overrides, valid offset/heading cases away from walls, invalid configurations and collisions at the start. Test whichever start-pose parsing helper is added, independently of ROS where feasible.
-4. `scripts/benchmark_localisation.py` (new): a standalone, bounded ROS 2 evaluation tool. Subscribe to `/localisation/pose`, `/localisation/valid` and simulator `/odom`, associate samples by timestamp or a documented tolerance, compute position and wrapped-yaw errors, and output a clear per-run summary plus optional CSV. **Never** publish odometry to, or otherwise feed ground truth into, the localisation node. It should work against separately started simulator and localisation processes; no automatic spawning of conflicting simulator instances in this first version.
+## 4. Verified repository and upstream integration status
 
-Acceptance: leave the localisation prior unchanged when overriding simulator truth; run several valid starts within the ±0.28 m lateral range and some inward/heading offsets; measure initial convergence and all-scan errors. Include a control trial where the initial guess differs from actual truth. Check the simulator remains usable on port 8080 and unrelated worlds still work.
+- `origin/main` at `79d3d9e` is merged (`7643627`): upstream's Ctrl-C race fix (also applied to `scan_for_slam`, which only this branch has), firmware arming, `fast_sweep`, and the clean Docker build. The clean build removes `build/` and `install/` only, so `ws/log/` results are kept.
+- Adam's open PRs #20 (`arena_localizer`, particle filter), #21 (run recorder) and #22 (`arena_sweep`) are **not** merged. #20 also edits `sim_node.py`, `index.html` and `sim.launch.py`, and makes `/odom` drift with `odom_noise`; scoring here already uses `/sim/ground_truth`, so that change would not corrupt our benchmarks, but the files will conflict.
+- Known CI issue, not caused by this work: running the smoke test repeatedly in one long-lived container makes `sim_node` fail to start on about every second run, on the merge commit as well. CI uses a fresh container each time, where it passes.
 
-## Corrected assumptions
+## Milestone A — Fixed-map initialisation (complete)
 
-- **Scan overlap.** The MS200 turns at 10 Hz and the board copies its 360-bin buffer every 80 ms, so with uniform rotation about 20% of bins are unchanged between consecutive scans. Consecutive scans are therefore not fully independent.
-- **Rolling bins.** Each published scan mixes returns from up to one rotation (about 100 ms), stamped at publication time. Milestone B simulates snapshot scans only; rolling-scan simulation is a separate later step, independent of any optimiser change.
-- **Angle binning.** The firmware truncates each return's angle to a whole degree (`firmware/main/ms200.c`), which probably adds a constant heading offset of about 0.5° and some angular jitter. To be confirmed on the hardware.
-- **Wall height.** The LiDAR is at 0.144 m and the walls are 0.157 m high, so a small tilt can lose far-wall returns. Missing returns must stay neutral evidence.
-- **Predicted ranges.** Inside the convex arena the predicted wall range along a beam is continuous in pose; its derivatives are discontinuous where the intersected wall changes.
-- **Symmetry.** The fourfold rotational ambiguity of the square arena is fundamental, so the global pose must come from the home-wall prior and continuity. Reflections do not in general reproduce the same ordered scan.
-- **Uncertainty.** A covariance from the inverse information matrix is an approximate local uncertainty, not a calibrated posterior.
-- **Cost.** Predicted per-scan costs are hypotheses until measured on the Pi 5.
+Six ideal-simulation starts (nominal, ±0.20 m, +0.28 m, heading and inward offsets) recovered truth to below 1e-6 m and 1e-5° from the unchanged nominal prior, including at 0° LiDAR yaw. A simulator-only start override (`start_x_m`, `start_y_m`, `start_yaw_deg`) moves truth without touching the prior.
 
-## Milestone B — Realistic LiDAR simulation (done)
+## Milestone B — Realistic snapshot LiDAR simulation (complete)
 
-`robot_sim/lidar.py` has a pure `ScanModel` (validated configuration) and `apply_sensor_errors()`: blind sectors, Bernoulli dropout, Gaussian range noise and range quantisation, in that order. A true range at or beyond `range_max`, or a noisy one pushed there, is a missing return; a range below `range_min` is published as measured. Nothing is clamped into the valid interval. One `random.Random(lidar_seed)` lives for the whole run and draws a dropout and a noise value for every beam, so each error keeps its own sequence. `sim_node` runs physics at `rate` and publishes scans at `scan_rate`; at equal rates the scan still follows each physics step, as before.
+`lidar.py` has `ScanModel` and `apply_sensor_errors()`: blind sectors, Bernoulli dropout, Gaussian noise and range quantisation, from one `random.Random(lidar_seed)` per run.
 
 | Parameter | `ideal` (default) | `ms200` | Status |
 |---|---|---|---|
@@ -61,98 +54,142 @@ Acceptance: leave the localisation prior unchanged when overriding simulator tru
 | `scan_range_quantum_m` | 0 | 0.001 | firmware |
 | `scan_noise_std_m` | 0 | 0.010 | provisional |
 | `scan_dropout_prob` | 0 | 0.02 | provisional |
-| `scan_blind_sectors_deg` | none | none | not measured |
 | `rate` (physics, Hz) | 20 | 100 | simulator only |
 
-The profile is `robot_sim/config/ms200.yaml`; the mounting stays only in `sensors.yaml`.
+Stationary live baseline: `ms200`, three starts × seeds 1–3, 2128 estimates, 100% valid, position RMSE 1.5–1.7 mm, heading RMSE 0.044–0.050°.
+
+## Waypoint acceptance — simulation (complete; hardware pending)
+
+`ros2 run robot_control localisation_test` drives a waypoint route on `/localisation/pose` and `/localisation/valid` alone, guards with `/scan`, and latches every fault with continuous zero commands. `scripts/localisation_route_sim.sh` runs it with truth. Without opponents: ideal and `ms200` circuits COMPLETE 7/7 in about 163 s, stop errors 3.5–4.1 cm (the 4 cm arrival tolerance), localisation at the stops ≤ 0.7 mm. All eight injected faults aborted as expected. Braking and clearance values are provisional; the rear beyond ±100° is blind.
+
+## Milestone C — Moving opponent simulation (complete)
+
+- **C1 Footprint geometry and containment.** `collision.py` adds a separating-axis rectangle test, arena-bounds containment and footprint outlines; `motion_collides()` takes optional fixed bodies. Tests show the existing segment test misses coincident and contained bodies, which is why the SAT test is needed.
+- **C2 Deterministic spawning.** `dynamics.py` places up to three 0.200 m opponents (by rule R5, not tied to our footprint) against the opposite, right and left walls, facing inwards, with seeded lateral offsets within the legal ±0.28 m span, resampling any spawn that is not clear. Each opponent has its own spawn and motion streams (`opponent-<purpose>-<seed>-<index>`), separate from the LiDAR generator, so adding opponents leaves earlier ones in place.
+- **C3 Multi-body motion and collision.** Random, bounded, piecewise-constant body velocities (speed ≤ `opponent_max_speed_m_s`, turn rate ≤ `opponent_max_turn_deg_s`, held 0.5–2 s). Bodies move one at a time each step, our robot first, each swept so no corner moves more than 1 cm between checks, against the walls and every other body at its current pose. A blocked opponent stays put and draws a new movement next step. Touching is allowed; overlap is not. This guarantees no overlap between checks for bodies of this size, not physically simultaneous collision resolution.
+- **C4 LiDAR occlusion and visualisation.** Scans raycast walls plus opponent outlines; the browser draws opponents as outlined squares and lists their poses.
+
+`opponent_count=0` (default) passes no bodies and no extra segments, so behaviour is unchanged. Opponents need `world:=competition_arena`.
 
 ```bash
-ros2 launch robot_bringup sim.launch.py world:=competition_arena
-ros2 launch robot_bringup sim.launch.py world:=competition_arena lidar_profile:=ms200 lidar_seed:=1
+ros2 launch robot_bringup sim.launch.py world:=competition_arena lidar_profile:=ms200 \
+    lidar_seed:=1 opponent_count:=3 opponent_seed:=1
+# still opponents: opponent_max_speed_m_s:=0.0 opponent_max_turn_deg_s:=0.0
 ```
 
-Baseline, existing optimiser unchanged, stationary, 20 s per run; the prior always stays at the nominal start. Starts are nominal `(0, -1.15, 90°)`, lateral +0.28 m `(-0.28, -1.15, 90°)` and combined `(-0.28, -1.13, 95°)`. Measured `/scan`: ideal 180 beams at 20.0 Hz; `ms200` 360 beams at 12.50 Hz (79.4–80.5 ms), 0.12–8.0 m, 2.0–2.1% zeros.
+Tests (`test_collision.py`, `test_dynamics.py`): contact, grazing and containment cases; identical trajectories per seed; long 1.5 m/s runs checking bounds, walls and every pair after each step; 10 m/s head-on and 8 m/s crossing (0.4–0.5 m per step) without tunnelling; static opponents; occlusion by the nearest of two opponents; beams through gaps.
 
-| Profile | Runs | Estimates | Valid | Position RMSE | Position p95 | Position max | Heading RMSE | Heading p95 | Heading max |
-|---|---|---|---|---|---|---|---|---|---|
-| `ideal` | 3 starts | 1132 | 100% | 0 | 0 | 0 | 0 | 0 | 0 |
-| `ms200` | 3 starts × seeds 1–3 | 2128 | 100% | 1.5–1.7 mm | 2.7–3.1 mm | 4.4 mm | 0.044–0.050° | 0.087–0.096° | 0.20° |
+## Milestone D — Reproducible baseline evaluation (complete)
 
-First valid estimates arrived 0.9–1.3 s after the benchmark started, mostly node start-up. The CI smoke test's intermittent `sweep_planner` failure on Ctrl-C (exit 1, rclpy `RCLError: context is not valid` from inside `spin()`) predates this work: repeating the smoke test's start, 8 s, Ctrl-C sequence 25 times in isolated containers failed 3 times at `f44a891` and 4 times with these changes, always with that error. `sweep_planner` is unchanged. These are optimistic: independent noise with no occlusion, bias, angle binning or motion. They are the reference for later milestones, not evidence of hardware accuracy.
+- **D1 Independent ground truth.** `sim_node` publishes `/sim/ground_truth` (`nav_msgs/Odometry`, map frame) each physics step. Truth, `/odom` and any scan taken in a step share one stamp and the pose is constant between steps, so the latest truth at or before a scan's stamp is exact. The simulator logs every refused move of our robot.
+- **D2 Shared estimator behaviour.** `tracking.py` (`tracking_setup`, `localise_scan`) is the node's former logic, unchanged; a test checks equality with direct matching.
+- **D3 Stamped diagnostics.** `/localisation/diagnostics` (`diagnostic_msgs/DiagnosticArray`) for every scan, stamped with it: validity, reason, candidate pose, RMS residual, inliers per wall, point count, iterations, processing time and scan age. Public topics are unchanged.
+- **D4 Offline and live benchmarking.** `scripts/benchmark_localisation.py` (live, default) and `... offline` (§ Benchmark methodology).
+- **D5 Measured baseline and failure analysis.** § Benchmark methodology and measured results.
 
-## Milestone C — Three moving robot occluders in simulation
+## Comparative experiment — odometry-assisted localisation (pending)
 
-Next after Milestone B.
+Compare against PR #20's particle filter only with equal geometry (square 0.200 m footprint), the same LiDAR mounting from `sensors.yaml`, the same starts, trajectories, seeds and scans, and scoring against `/sim/ground_truth`. Its odometry noise must come from its own seeded stream. The PR's circular collision radius, `map -> odom` publisher, `/arena_pose` topic and browser port must be reconciled first.
 
-- Model exactly three additional bodies, each a rotating 0.200 × 0.200 m square. They are **dynamic simulator obstacles**, not extra localisation landmarks and not independent ROS robots unless a later test requires that.
-- Use deterministic random seeds, bounded speeds and turn rates, and collision-checked motion against arena walls, our robot and each other. On blocked moves, turn/choose a new velocity instead of tunnelling through geometry. Maintain reproducible initial placements with no overlaps.
-- At every scan, raycast against the fixed walls **and** the current other-robot outline segments. Keep the known map in the estimator wall-only; other robots are unmodelled occluders from its point of view.
-- Show all squares in the existing simulator browser, visibly distinguished from our robot. Report their positions in browser/debug ground truth only, not as localisation inputs.
-- Make the robot count and seed configurable, with `count=0` preserving the current baseline. Tests cover motion bounds, collision avoidance, ray occlusion and reproducibility.
+## Decision gate — is estimator revision justified? (yes)
 
-Likely files in this later milestone: `robot_sim/robot_sim/sim_node.py`, `robot_sim/robot_sim/lidar.py` and/or a small plain-Python dynamics helper, `robot_sim/robot_sim/web/index.html`, with associated simulator tests. Implement after Milestone B, so failures are attributable.
+The baseline is far more precise than needed in benign conditions, but its **validity check accepts gross errors**. Measured with the unchanged estimator:
 
-## Milestone D — Baseline occlusion and noise benchmark
+1. **Moving opponents capture the association.** In 60 s stationary trials at the start, 15 of 40 trials with three moving opponents and 5 of 40 with one produced gross false-valid estimates, up to 1.28 m. An opponent near our home wall presents faces parallel to it and within the 0.25 m gate, which become home-wall inliers; tracking from the shifted pose lets the estimate slide backwards through the wall while still "valid". Every such scan was observable at the true pose.
+2. **Symmetric re-acquisition.** After 1.0 or 1.5 s without returns while turning at 1.5 rad/s, every trial locked onto the 90°-rotated pose and reported it valid. After 0.5 s every trial recovered correctly.
+3. **No recovery after a long translation.** After 0.3–0.45 m of forward travel without returns, the estimate never became valid again (safe, but lost).
+4. **Underconstrained views.** With only ±20° visible, valid estimates appeared when the sector crossed a corner after a long invalid period, all at the 90°-rotated pose.
 
-Run the existing matcher across noise, dropout and opponent conditions with several seeds before changing it (see Milestone E). Make `scripts/` available in the simulator container.
+No in-spec estimate was rejected in any scenario: validity is too permissive, not too strict. Milestone E is justified, starting with consistency checks rather than a new optimiser.
 
-## Milestone E — Model-aware occlusion handling
+## Milestone E — Model-aware occlusion rejection (next)
 
-- Start only from the Milestone D baseline with the existing point-to-wall solver.
-- Compare it with a wall-raycast observation model using `r_wall(q, alpha)` for each beam. For a return close to predicted wall range, use robust wall agreement; for a shorter return, treat it as potential occlusion and downweight/reject; for a longer return, diagnose inconsistency rather than treating it as a valid wall hit.
-- Do **not** minimise a one-sided cost that is zero whenever all beams are classified as occluded: require minimum inlier counts, nonparallel wall support, informative angular coverage and a reasonable prior/jump gate. Return `valid=false` when the pose is underconstrained.
-- Consider a hybrid method: use existing point-to-wall matching to generate candidates, then score/verify them with the predicted-range model. Benchmark computational cost before replacing the existing optimiser.
-- Add tests for robots obscuring the opposite wall, two adjacent walls, near-wall operation, missing returns, spurious long ranges, noise and erroneous candidate poses.
+- **E1 Predicted wall ranges.** For candidate `q`, raycast each used beam from the mounted LiDAR to the first wall, `r_wall(q, α)`, and classify returns as wall-consistent, short (possible foreground), long (inconsistent with `q`) or missing. Check footprint containment of `q`.
+- **E2 Hybrid classification and refitting.** Gauss–Newton candidates as now, then refit on wall-consistent points only; never a universal near-range cutoff. Guard against "everything is occluded".
+- **E3 Observability and uncertainty.** Validity from support on both wall directions and the information matrix; any covariance is approximate local uncertainty, not a calibrated posterior. A lost-state rule (time since last valid, motion since) so a stale prior cannot re-acquire a symmetric pose as valid.
+- **E4 Held-out comparison.** Paired against the baseline on the same seeds, with new held-out seeds; targets in § Acceptance criteria.
 
-Acceptance: no false-confidence estimate when too few walls remain observable; maintain good pose accuracy where independent walls are visible; measure the speed/robustness trade-off at the board's 12.5 Hz scan rate.
+Start with E1 and E3 as validation only, measured on the 60 s moving-opponent, blackout and underconstrained sets, before any refit.
 
-## Milestone F — Fast, continuous LiDAR-only tracking
+## Milestone F — Continuous LiDAR-only tracking (later)
 
-- Simulate rolling scans (per-bin acquisition time during the 10 Hz rotation) as its own step, before any de-skewing or optimiser change.
-- Start from the last accepted LiDAR pose and use scan timestamps (`dt`). Measure how much the robot moves between scans at varied commanded speeds and angular velocities.
-- Investigate a simple constant-velocity pose prediction derived only from the last two valid LiDAR estimates; use a speed- and `dt`-aware innovation gate. Compare against the existing previous-pose-only baseline.
-- On poor wall visibility, mark estimates invalid and retain the last accepted pose with an explicit age; do not silently publish it as current ground truth. On recovery, broaden candidate initialisation without jumping to a symmetric square-arena solution.
-- Separate prediction from LiDAR measurement matching in interfaces, but do not implement IMU or wheel-odometry fusion now. A future predictor can accept other sensor inputs without changing `scan_matcher.py`.
-- Label any published covariance as approximate local uncertainty (from the inverse information matrix), not a calibrated posterior; the current `initial_pose_sigma` is a fixed prior.
+- **F1 Rolling acquisition and angular binning.** Simulate the MS200's 10 Hz rotation with 12.5 Hz publication and whole-degree truncation (≈0.5° expected bias).
+- **F2 Motion prediction.** Constant velocity from the last two accepted poses, with timestamp-aware gates; keep prediction separate from fitting.
+- **F3 Invalidity and local recovery.** Explicit stale state; local recovery only where continuity supports it, never global claims against the 90° symmetry.
+- **F4 Optional de-skewing.**
 
-Acceptance: measure validity rate, localisation error, latency and relocalisation after temporary occlusion at low and high speeds.
+The unused `tracking` and `imu_fusion` sections of `localisation.yaml` should become meaningful in E3/F2 or be removed.
 
-## Milestone G — Real robot validation
+## Milestone G — Physical validation (later)
 
-- Re-measure the 20 mm LiDAR forward offset and verify yaw against the actual installed sensor and TF.
-- Check the firmware's whole-degree angle binning for a heading offset, and whether far walls return reliably given the 13 mm wall-height margin.
-- Measure range noise and dropout to replace the provisional `ms200` values.
-- Compare physical wall ranges to the geometry, including ranges near walls, chassis occlusion and other robots. Keep physical motor commands separate from localisation testing until stationary checks pass.
-- Confirm no conflicting `map -> odom` TF publisher runs alongside Jack's SLAM. Integrate with his navigation only after the independent estimator has measurable reliability.
+- **G1 Read-only recording and isolated replay.** Review PR #21's recorder; it starts on a `/cmd_vel` publisher, which stationary dry runs deliberately lack, so it needs a start trigger that is not a motor command. Replay on an isolated domain, never 20, with `/cmd_vel` excluded.
+- **G2 Mounting and noise calibration.** LiDAR offset and yaw, angle binning, wall-height margin (13 mm), noise and dropout.
+- **G3 Stationary and controlled occlusion trials** with measured corner and centre positions and 20 cm objects.
+- **G4 Hand-pushed trajectories.**
 
-## Closed-loop waypoint acceptance test (simulation done; hardware pending)
+No physical motion without separate approval.
 
-`ros2 run robot_control localisation_test` drives a waypoint route on `/localisation/pose` and `/localisation/valid` alone (never `/odom`), checks `/scan` for obstacles, and logs `run.yaml`, `ticks.csv`, `waypoints.csv` and `summary.yaml` under `log/localisation_test/<run id>/`. It is a dry run by default and then has no `/cmd_vel` publisher at all; the view is `DriverView` on port 8082. Pure logic: `robot_control/waypoints.py` (route and clearance) and `robot_control/waypoint_control.py` (controller, guards, state machine).
+## Acceptance criteria
 
-- **Route** from `arena.yaml` and `match.yaml`: start, staging (0.30 m from the home wall), four corners inset 0.30 m, return staging 0.30 m inward of the home stop, home stop 0.10 m inward of the `end` pose. The home stop is reached facing the home wall, so the summary reports `home_stop_reached` and `end_pose_reached` separately; the latter is never claimed.
-- **Turn, drive, stop.** ALIGNING commands rotation only; MOVING drives straight forward only, because any sideways component sweeps the flanks beside the rear corners, outside the ±100° lidar view. A 0.5 s zero-command pause separates them. The only move closer than 0.08 m to a wall is the straight departure away from it; a turn at the start is refused, so readiness requires the start heading within 5°.
-- **Faults latch** in every active state with a zero command published each tick until restart: invalid or stale localisation (counting a `False` that a later `True` overwrote), stale scan, pose jump, obstacle or unseen gap in the swept path, path outside the protected sector, no progress, waypoint or total time limit, another `/cmd_vel` publisher. Stopping distance uses the fastest command of the last second, the scan age and a provisional braking rate.
-- **Simulation** (`scripts/localisation_route_sim.sh`, forced `ROS_LOCALHOST_ONLY=1`, refuses `ROS_DOMAIN_ID=20`) with ground truth from the existing benchmark, which now also fills `waypoints.csv`:
+| Criterion | Target | Baseline (unchanged estimator) |
+|---|---|---|
+| Ideal simulation | no regression | 0 error, 100% valid |
+| Initialisation | ≥ 95% in representative conditions | 100% (240/240) outside the underconstrained set |
+| Accuracy when observable | position p95 < 3 cm, heading p95 < 3° | met in every pooled scenario except where gross errors dominate |
+| Gross false-valid (> 10 cm or > 5°) | none in the underconstrained suite, none expected elsewhere | **fails**: underconstrained 51 scans; moving opponents 12–38% of 60 s trials; symmetric re-acquisition |
+| Throughput | sustain 12.5 Hz; p95 < 40 ms on the Pi 5 (provisional) | laptop p95 7–10 ms tracking; Pi 5 not measured |
+| Invalidation and recovery | reliable and bounded | 0.5 s outage: recovered; ≥ 1 s while moving: lost or wrong |
+| Simulated bodies | no collisions or overlaps | none observed |
+| Waypoint controller | latched aborts preserved | preserved |
 
-| Run | Outcome | True stop error | Estimate vs truth at stops | Localisation while running (RMSE / p95 / max) |
-|---|---|---|---|---|
-| ideal circuit | COMPLETE 7/7, 164 s | 3.7–4.0 cm | 0 | 0 |
-| ms200 circuit, seeds 1–3 | COMPLETE 7/7 each, 163 s | 3.5–4.1 cm | ≤ 0.7 mm, ≤ 0.02° | 1.9–2.0 mm / 3.5–3.8 mm / 12.5 mm; heading max 1.1° |
-| staging, turn test, corner1 (both profiles) | COMPLETE | 3.5–3.9 cm; turn headings 3.4–3.9° | ≤ 0.4 mm | similar |
+Accuracy is always reported with valid coverage. Controller stopping error is reported separately from estimation error.
 
-Stop errors sit at the 4 cm arrival tolerance by design: the robot stops on entering it. Maximum command 0.10 m/s and 0.30 rad/s; no invalid messages; full end pose 0.13–0.14 m and about 170° away, correctly reported as not reached.
+## Benchmark methodology and measured results
 
-All eight injected faults (localisation node stopped, a `False` validity, a 1.6 m pose jump, simulator stopped, a second `/cmd_vel` publisher, a wall inside an enlarged braking margin, a ±30° protected sector, a 3 mm/s speed limit) ended ABORTED with the expected reason and about 85 consecutive published zero commands over the following 4 s, while valid localisation resumed. Stopping the simulator reports a stale pose first; the stale-scan reason itself is covered by unit tests. Fault injection also found that the node crashed when logging its abort (fixed).
+**Offline** (`benchmark_localisation.py offline`): 12 s trials (or `--duration`) of scripted body-frame motion — stationary; forward 0.3 m/s for 1.5 m; strafe 0.3 m/s left 0.6 m then right 1.2 m; rotate 1.5 rad/s for 600° — from the nominal start and from `(-0.28, -1.13, 95°)`. The prior is always nominal. Physics and scan rates follow each profile (100 Hz / 12.5 Hz for `ms200`). The LiDAR seed and opponent seed equal the trial seed, so scenarios with the same seed are paired. Truth is used only for scoring and to label a scan *observable*: at the true pose, at least 10 points within 0.10 m of a home or opposite wall and of a left or right wall. *False-invalid* means an observable scan was rejected although its candidate was in spec. Output goes to `ws/log/localisation_benchmark/<id>/` (`run.yaml`, `trials.csv`, `scans.csv`, `summary.md`); results are deterministic.
 
-**Limitations.** Braking, delay and clearance values are provisional. The rear beyond ±100° is blind: turns check it only against the known walls. Lidar returns closer than `range_min` (0.12 m) cannot confirm the region just ahead of the front edge. Not yet tested with opponents (Phase B) or on hardware; true accuracy on the robot needs tape or camera measurements in the `true_*` columns of `waypoints.csv`.
+**Live**: `benchmark_localisation.py` scores every `/localisation/diagnostics` message against `/sim/ground_truth` and reports latency, scan age and skipped scans.
 
-## Evaluation protocol and provisional targets
+### Quick suite — 264 trials, 42,024 scans, revision `04daed5`
 
-- **Scenarios:** nominal start, legal lateral extremes `±0.28 m`, intermediate offsets, inward-translated starts, small heading errors with physically collision-free positions, moving paths, increasing obstacle occlusion.
-- **Metrics:** valid-initialisation fraction, time to first valid estimate, positional error/RMSE and p95, wrapped heading error/RMSE and p95, largest pose jump, wall inliers and wall diversity, scan rate, solver p50/p95 latency and stale-scan fraction.
-- **Provisional clean-simulation targets:** position error < 0.03 m, yaw error < 3°, ≥95% successful initialisations, first reliable estimate within ~1 s, and processing fast enough to keep up with the 20 Hz scan stream. Treat these as acceptance criteria to measure, not established results.
-- **Reproducibility:** record arena/sensor config, simulator world, start pose, random seed, noise/occlusion setting, test duration and code revision for each run. Report failure cases instead of weakening tests.
+| Scenario | Valid | Init | Pos RMSE / p95 / max (mm) | Yaw RMSE / p95 / max (°) | Out of spec | Gross false valid |
+|---|---|---|---|---|---|---|
+| ideal | 100% | 24/24 | 0 / 0 / 0 | 0 / 0 / 0 | 0 | 0 |
+| ms200 | 100% | 24/24 | 1.6 / 2.8 / 11.6 | 0.065 / 0.113 / 0.79 | 0 | 0 |
+| noise 30 mm | 100% | 24/24 | 4.8 / 8.4 / 24.9 | 0.179 / 0.348 / 0.86 | 0 | 0 |
+| dropout 30% | 100% | 24/24 | 1.9 / 3.3 / 14.5 | 0.077 / 0.136 / 1.10 | 0 | 0 |
+| 1 static opponent | 100% | 24/24 | 5.9 / 9.4 / 11.7 | 0.145 / 0.347 / 0.79 | 0 | 0 |
+| 3 static | 100% | 24/24 | 6.7 / 10.2 / 16.6 | 0.173 / 0.364 / 1.01 | 0 | 0 |
+| 3 moving | 99.9% | 24/24 | 124 / 16.9 / 1280 | 0.208 / 0.428 / 2.08 | 52 | 67 (1 trial) |
+| combined (30 mm, 10%, 3 moving) | 99.9% | 24/24 | 125 / 20.5 / 1286 | 0.310 / 0.623 / 2.93 | 60 | 74 (2 trials) |
+| 3 static near walls | 100% | 24/24 | 9.0 / 13.9 / 40.2 | 0.217 / 0.429 / 1.20 | 15 | 0 |
+| 1.5 s outage at 4 s | 73.8% | 24/24 | 440 / 1065 / 1068 | 38.6 / 90.0 / 90.8 | 0 | 491 (6 rotate trials) |
+| underconstrained (±20° visible) | 2.1% | 0/24 | 856 / 1070 / 1073 | 73.2 / 90.4 / 90.7 | 0 | 51 |
 
-## Scope boundaries
+Pooled RMSE is dominated by single gross trials where they occur; p95 and trial counts are the fairer summary.
 
-Do not build SLAM, learn a new map, change Jack's navigation code, add IMU fusion, or use `/odom` as an estimator input. Do not push or merge until changes are reviewed and tested. Preserve existing other-world simulation behaviour and the current stable nominal-start benchmark.
+### Targeted expansions
+
+- **20 seeds, 12 s** (480 trials): `ms200` and one moving opponent, no gross errors; three moving, 1 of 160 trials gross, 6 out of spec.
+- **60 s stationary** (80 trials): one moving opponent, 5/40 trials gross (max 0.60 m), 8/40 out of spec; three moving, 15/40 gross (max 1.28 m), 21/40 out of spec. Valid coverage stayed 99.4–99.9%: the estimator did not notice.
+- **Noise and dropout** (24 trials each): position p95 1.4 / 4.2 / 8.4 mm at 5 / 15 / 30 mm noise; 2.9 / 3.3 mm at 10% / 30% dropout. All in spec.
+- **Outage length** (24 trials each): 0.5 s, all recovered within 0.06 s; 1.0 s and 1.5 s, all six rotating trials re-acquired at 90° and all six forward trials never recovered.
+
+### Live ROS runs (`ms200`, laptop, Ryzen 9 8940HX)
+
+- Stationary with three moving opponents, 60 s × 3 seeds: seed 1 clean (RMSE 2.7 mm); seed 2 slid 1.29 m (281 gross scans); seed 3 had 12 gross scans (max 0.15 m). Opponent motion depends on timing live, so live runs are not reproducible scan for scan.
+- Processing p50 4.3–4.9 ms, p95 6–10 ms, max 26–57 ms; scan age at receipt p50 ≈ 3 ms, p95 < 4.2 ms; no skipped scans.
+- Waypoint circuit: one moving opponent COMPLETE 7/7 in 163 s; three moving (seeds 1–3) and three static ABORTED, latched, on "obstacle in the path" after 6–62 s; no refused moves, so no collisions; localisation 100% valid, max error 8–29 mm. Under heavy load from outside the container, two runs aborted on "localisation pose stale" (processing p50 60 ms, scan age up to 0.83 s): the controller reacted correctly.
+
+### Processing cost (offline, one process)
+
+Tracking p50 2.4 ms (ideal) and 3.9 ms (`ms200`), p95 3.8 and 7.0 ms, at most 15.5 ms in any scenario; first-scan initialisation with five seeds 15–36 ms p50, at most 46 ms (81 ms in an earlier run of the same trials). `_closest_wall` takes about 85% of estimator time, because every iteration re-linearises all points for scoring and backtracking. Pi 5 figures are still needed.
+
+## Known limitations and open decisions
+
+- Snapshot scans only; no rotation during a sweep, angle truncation or chassis occlusion.
+- Opponents are taller than the LiDAR plane by assumption; real robots may be lower.
+- Opponents move one at a time per step, swept at 1 cm; they never push each other.
+- Live opponent runs are not deterministic; offline trials are.
+- The near-wall placements and outage windows are single configurations, not sweeps.
+- Open: whether E's first step is validation only or validation plus refit; the lost-state rule and its time and distance limits; whether to keep or remove the unused `tracking` and `imu_fusion` settings; how to reconcile PR #20's interfaces before the comparative experiment.
