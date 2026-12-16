@@ -14,6 +14,10 @@ velocity you command, and the lidar is a raycast against line segments from its
 configured mounting (localisation/config/sensors.yaml). That is enough
 to test driving patterns, and it runs anywhere Python runs.
 
+In the competition arena, up to three opponents (opponent_count) start against
+the other walls and drive randomly (robot_sim/dynamics.py). The lidar sees
+them; nothing else is told where they are.
+
 Run it:   ros2 launch robot_bringup sim.launch.py
 Watch it: http://localhost:8080
 """
@@ -30,9 +34,13 @@ from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
 from tf2_ros import TransformBroadcaster
 
+from localisation.frames import load_arena_frame
 from localisation.sensors import lidar_mount, load_sensor_config
 from robot_sim import world as world_lib
 from robot_sim.collision import collides_with_segments, motion_collides
+from robot_sim.dynamics import (
+    OpponentConfig, arena_bounds, integrate_pose, opponent_segments, spawn_opponents,
+    step_opponents)
 from robot_sim.lidar import (
     ScanModel, apply_sensor_errors, beam_angles, blind_sectors, lidar_world_pose,
     simulate_ranges)
@@ -98,6 +106,11 @@ class SimNode(Node):
         self.declare_parameter('start_x_m', '')
         self.declare_parameter('start_y_m', '')
         self.declare_parameter('start_yaw_deg', '')
+        # Opponents: competition_arena only. Zero speed and turn rate keep them still.
+        self.declare_parameter('opponent_count', 0)
+        self.declare_parameter('opponent_seed', 0)
+        self.declare_parameter('opponent_max_speed_m_s', 0.5)
+        self.declare_parameter('opponent_max_turn_deg_s', 180.0)
 
         world_name = self.get_parameter('world').value
         self.rate = float(self.get_parameter('rate').value)
@@ -136,6 +149,7 @@ class SimNode(Node):
         self.last_cmd_time = self.get_clock().now()
         self.trail = [(self.x, self.y)]
         self.collided = False
+        self._spawn_opponents(world_name)
 
         # --- ROS interface: identical to the real robot ---
         self.create_subscription(Twist, 'cmd_vel', self.on_cmd_vel, 10)
@@ -159,6 +173,29 @@ class SimNode(Node):
             f'scan {self.scan_model.beams} beams at {self.scan_model.rate_hz:g} Hz, '
             f"{'mecanum' if self.strafe else 'diff'} drive -- "
             f'watch it at http://localhost:{self.get_parameter("viz_port").value}')
+
+    def _spawn_opponents(self, world_name):
+        value = self.get_parameter
+        self.opponent_config = OpponentConfig(
+            count=value('opponent_count').value,
+            seed=value('opponent_seed').value,
+            max_speed_m_s=float(value('opponent_max_speed_m_s').value),
+            max_turn_rad_s=math.radians(float(value('opponent_max_turn_deg_s').value)),
+        )
+        self.opponents = []
+        self.bounds = None
+        if self.opponent_config.count == 0:
+            return
+        if world_name != 'competition_arena':
+            raise ValueError('opponents need world:=competition_arena')
+        arena = load_arena_frame()
+        self.bounds = arena_bounds(arena)
+        self.opponents = spawn_opponents(
+            self.opponent_config, arena, self.segments,
+            occupied=[((self.x, self.y, self.theta), self.footprint)])
+        self.get_logger().info(
+            f'{len(self.opponents)} opponents, seed {self.opponent_config.seed}, '
+            f'up to {self.opponent_config.max_speed_m_s:g} m/s')
 
     def _scan_model(self):
         value = self.get_parameter
@@ -201,21 +238,23 @@ class SimNode(Node):
             self.vx = self.vy = self.wz = 0.0
 
         # Integrate body velocities into the world frame (mecanum: vy is real).
-        cos_t, sin_t = math.cos(self.theta), math.sin(self.theta)
-        nx = self.x + (self.vx * cos_t - self.vy * sin_t) * self.dt
-        ny = self.y + (self.vx * sin_t + self.vy * cos_t) * self.dt
-
-        nt = math.atan2(math.sin(self.theta + self.wz * self.dt),
-                        math.cos(self.theta + self.wz * self.dt))
+        nx, ny, nt = integrate_pose((self.x, self.y, self.theta),
+                                    self.vx, self.vy, self.wz, self.dt)
 
         # Collision: refuse the whole move, turn included, if the square
-        # footprint would pass into a wall on the way.
+        # footprint would pass into a wall or an opponent on the way.
+        bodies = [(o.pose, self.opponent_config.footprint_m) for o in self.opponents]
         if motion_collides((self.x, self.y, self.theta), (nx, ny, nt),
-                           self.footprint, self.segments):
+                           self.footprint, self.segments, bodies=bodies):
             self.collided = True
         else:
             self.x, self.y, self.theta = nx, ny, nt
             self.collided = False
+
+        # Then each opponent, against the walls, us and each other
+        if self.opponents:
+            step_opponents(self.opponents, self.dt, self.opponent_config, self.segments,
+                           self.bounds, [((self.x, self.y, self.theta), self.footprint)])
 
         if math.hypot(self.x - self.trail[-1][0], self.y - self.trail[-1][1]) > 0.05:
             self.trail.append((self.x, self.y))
@@ -236,6 +275,9 @@ class SimNode(Node):
             'ranges': self.ranges,
             'angle_min': -math.pi,
             'angle_increment': 2.0 * math.pi / self.scan_model.beams,
+            'opponents': [{'x': o.pose[0], 'y': o.pose[1], 'theta': o.pose[2],
+                           'blocked': o.blocked} for o in self.opponents],
+            'opponent_footprint': self.opponent_config.footprint_m,
         })
 
     # ----------------------------------------------------------------- output
@@ -258,7 +300,9 @@ class SimNode(Node):
         scan.range_max = model.range_max
 
         # Beam angles are relative to the lidar, which is mounted turned.
-        ideal = simulate_ranges(self._lidar_pose(), model.beams, self.segments,
+        segments = self.segments + opponent_segments(
+            self.opponents, self.opponent_config.footprint_m)
+        ideal = simulate_ranges(self._lidar_pose(), model.beams, segments,
                                 model.range_max)
         self.ranges = apply_sensor_errors(ideal, self.beam_angles, model, self.lidar_rng)
 

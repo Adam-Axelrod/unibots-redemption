@@ -17,6 +17,38 @@ def footprint_corners(pose, footprint_m):
     ]
 
 
+# Return the four edges of the footprint outline in world coordinates
+def footprint_segments(pose, footprint_m):
+    corners = footprint_corners(pose, footprint_m)
+    return [(corners[i], corners[(i + 1) % 4]) for i in range(4)]
+
+
+# Separating-axis test for two oriented rectangles; touching is not an overlap
+def rectangles_overlap(pose_a, footprint_a, pose_b, footprint_b, tolerance_m=1e-9):
+    corners_a = footprint_corners(pose_a, footprint_a)
+    corners_b = footprint_corners(pose_b, footprint_b)
+
+    for yaw in (pose_a[2], pose_b[2]):
+        for axis in ((math.cos(yaw), math.sin(yaw)), (-math.sin(yaw), math.cos(yaw))):
+            proj_a = [axis[0] * x + axis[1] * y for x, y in corners_a]
+            proj_b = [axis[0] * x + axis[1] * y for x, y in corners_b]
+            if (min(max(proj_a), max(proj_b)) - max(min(proj_a), min(proj_b))
+                    <= tolerance_m):
+                return False
+
+    return True
+
+
+# Check every footprint corner lies within axis-aligned bounds (x_min, y_min, x_max, y_max)
+def footprint_within_bounds(pose, footprint_m, bounds, tolerance_m=1e-9):
+    x_min, y_min, x_max, y_max = bounds
+    return all(
+        x_min - tolerance_m <= x <= x_max + tolerance_m
+        and y_min - tolerance_m <= y <= y_max + tolerance_m
+        for x, y in footprint_corners(pose, footprint_m)
+    )
+
+
 # Detect whether a segment crosses the interior of an axis-aligned rectangle
 def _segment_in_rectangle(a, b, hx, hy):
     ax, ay = a
@@ -70,13 +102,15 @@ def collides_with_segments(pose, footprint_m, segments, tolerance_m=1e-9):
     return False
 
 
-# Check intermediate poses to avoid stepping through a thin wall
+# Check intermediate poses to avoid stepping through a thin wall or another body
+# Bodies are (pose, footprint) rectangles held fixed for the whole move.
 def motion_collides(
     start_pose,
     end_pose,
     footprint_m,
     segments,
     max_corner_step_m=0.01,
+    bodies=(),
 ):
     if max_corner_step_m <= 0:
         raise ValueError('max_corner_step_m must be positive')
@@ -108,6 +142,9 @@ def motion_collides(
         )
 
         if collides_with_segments(pose, footprint_m, segments):
+            return True
+        if any(rectangles_overlap(pose, footprint_m, body_pose, body_footprint)
+               for body_pose, body_footprint in bodies):
             return True
 
     return False

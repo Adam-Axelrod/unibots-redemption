@@ -7,6 +7,8 @@
         start_x_m:=0.20 start_y_m:=-1.15 start_yaw_deg:=90  # move ground truth only
     ros2 launch robot_bringup sim.launch.py world:=competition_arena \
         lidar_profile:=ms200 lidar_seed:=1     # noisy MS200-like scans at 12.5 Hz
+    ros2 launch robot_bringup sim.launch.py world:=competition_arena \
+        opponent_count:=3 opponent_seed:=1     # three robots driving at random
 
 Then open http://localhost:8080 and, in another terminal, run whatever you are
 working on:  ros2 run robot_control square_driver
@@ -42,6 +44,14 @@ def _sim_node(context):
     port = LaunchConfiguration('viz_port')
     drive = LaunchConfiguration('drive')
     seed = ParameterValue(LaunchConfiguration('lidar_seed'), value_type=int)
+    opponents = {
+        'opponent_count': ParameterValue(LaunchConfiguration('opponent_count'), value_type=int),
+        'opponent_seed': ParameterValue(LaunchConfiguration('opponent_seed'), value_type=int),
+        'opponent_max_speed_m_s': ParameterValue(
+            LaunchConfiguration('opponent_max_speed_m_s'), value_type=float),
+        'opponent_max_turn_deg_s': ParameterValue(
+            LaunchConfiguration('opponent_max_turn_deg_s'), value_type=float),
+    }
     # Kept as strings so an omitted value stays '' rather than a number.
     start = {name: ParameterValue(LaunchConfiguration(name), value_type=str)
              for name in ('start_x_m', 'start_y_m', 'start_yaw_deg')}
@@ -54,7 +64,7 @@ def _sim_node(context):
         name='sim_node',
         output='screen',
         parameters=[*profile, {'world': world, 'viz_port': port, 'drive': drive,
-                               'lidar_seed': seed, **start}],
+                               'lidar_seed': seed, **start, **opponents}],
     )]
 
 
@@ -88,6 +98,18 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'lidar_seed', default_value='0',
             description='seed for the simulated LiDAR noise and dropout'),
+        DeclareLaunchArgument(
+            'opponent_count', default_value='0',
+            description='0 to 3 opponents at the other walls (competition_arena only)'),
+        DeclareLaunchArgument(
+            'opponent_seed', default_value='0',
+            description='seed for the opponents\' start offsets and motion'),
+        DeclareLaunchArgument(
+            'opponent_max_speed_m_s', default_value='0.5',
+            description='opponent speed limit; 0 with a 0 turn rate keeps them still'),
+        DeclareLaunchArgument(
+            'opponent_max_turn_deg_s', default_value='180.0',
+            description='opponent turn-rate limit, degrees per second'),
 
         OpaqueFunction(function=_sim_node),
 

@@ -9,6 +9,7 @@
     --bg: #0f1419; --panel: #171d24; --line: #2a333d;
     --ink: #e6edf3; --dim: #8b98a5;
     --robot: #4dd4c0; --ray: #f5a35c; --trail: #3b6ea8; --hit: #e5534b;
+    --opponent: #b58cf0;
   }
   * { box-sizing: border-box; }
   body {
@@ -80,6 +81,10 @@
         <kbd>A</kbd><kbd>D</kbd> strafe sideways
       </p>
       <p class="hint">Your own node publishing <code>/cmd_vel</code> drives it too.</p>
+    </div>
+    <div class="card" id="opponents-card" hidden>
+      <h2>Opponents</h2>
+      <div id="opponents" class="hint"></div>
     </div>
     <div class="card">
       <h2>State</h2>
@@ -158,7 +163,27 @@ function draw() {
   }
   ctx.stroke();
 
+  if (state && state.opponents) {
+    for (const o of state.opponents) drawOpponent(o, state.opponent_footprint);
+  }
   if (state && typeof state.x === 'number') drawRobot(state);
+}
+
+// Opponents: outlined, front edge marked, so they never look like our robot.
+function drawOpponent(o, footprint) {
+  const [length, width] = footprint || [0.2, 0.2];
+  const hx = length / 2 * scale, hy = width / 2 * scale;
+  ctx.save();
+  ctx.translate(tx(o.x), ty(o.y));
+  ctx.rotate(-o.theta);
+  ctx.fillStyle = 'rgba(181,140,240,0.25)';
+  ctx.fillRect(-hx, -hy, 2 * hx, 2 * hy);
+  ctx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue('--opponent').trim();
+  ctx.lineWidth = 2;
+  ctx.strokeRect(-hx, -hy, 2 * hx, 2 * hy);
+  ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(hx, -hy); ctx.lineTo(hx, hy); ctx.stroke();
+  ctx.restore();
 }
 
 // The configured square footprint, with the front edge marked.
@@ -216,7 +241,12 @@ src.onmessage = e => {
   document.getElementById('vy').textContent = fmt(state.vy) + ' m/s';
   document.getElementById('wz').textContent = fmt(state.wz) + ' rad/s';
   const col = document.getElementById('collision');
-  col.textContent = state.collided ? 'BLOCKED — touching a wall' : 'clear';
+  col.textContent = state.collided ? 'BLOCKED — touching a wall or robot' : 'clear';
+  const opp = state.opponents || [];
+  document.getElementById('opponents-card').hidden = !opp.length;
+  document.getElementById('opponents').innerHTML = opp.map((o, i) =>
+    `${i + 1}: ${fmt(o.x)}, ${fmt(o.y)} m, ${fmt(o.theta * 180 / Math.PI, 0)}°` +
+    (o.blocked ? ' <span class="warn">blocked</span>' : '')).join('<br>');
   col.className = state.collided ? 'warn' : 'hint';
   draw();
 };
