@@ -105,6 +105,7 @@ def summarise(rows, outage=None):
         for k in ('rmse', 'p95', 'max'):
             out[f'{name}_{k}'] = s.get(k, math.nan)
     out['in_spec'] = sum(in_spec(r) for r in valid)
+    out['accurate_coverage'] = out['in_spec'] / len(rows) if rows else math.nan
     out['false_valid'] = sum(gross(r) for r in valid)
     out['out_of_spec'] = len(valid) - out['in_spec'] - out['false_valid']
     # A rejected scan whose candidate was in specification, when there was evidence to judge:
@@ -144,6 +145,7 @@ def summarise(rows, outage=None):
         out['valid_in_outage'] = sum(r['valid'] for r in during)
         back = next((r for r in valid if r['t'] >= end and in_spec(r)), None)
         out['recovery_s'] = back['t'] - end if back else math.nan
+        out['recovered'] = back is not None
     if rows and 'processing_ms' in rows[0]:
         times = [r['processing_ms'] for r in rows]
         out['proc_p50_ms'] = percentile(times, 0.5)
@@ -396,6 +398,12 @@ MOTIONS = {
                (4.0, 0.0, -0.3, 0.0), (3.5, 0.0, 0.0, 0.0)],
     'rotate': [(1.0, 0.0, 0.0, 0.0), (1.5, 0.3, 0.0, 0.0), (7.0, 0.0, 0.0, 1.5),
                (2.5, 0.0, 0.0, 0.0)],
+    'rotate_slow': [(1.0, 0.0, 0.0, 0.0), (1.5, 0.3, 0.0, 0.0), (9.0, 0.0, 0.0, 0.5),
+                    (0.5, 0.0, 0.0, 0.0)],
+    'rotate_fast': [(1.0, 0.0, 0.0, 0.0), (1.5, 0.3, 0.0, 0.0), (3.0, 0.0, 0.0, 3.0),
+                    (6.5, 0.0, 0.0, 0.0)],
+    # Drive to the middle of the arena and stay, away from every wall
+    'centre_hold': [(1.0, 0.0, 0.0, 0.0), (3.83, 0.3, 0.0, 0.0), (7.17, 0.0, 0.0, 0.0)],
 }
 
 # Static opponents placed against walls in the robot's view (map x, y, yaw degrees)
@@ -416,11 +424,16 @@ SCENARIOS = {
     'blackout': {'profile': 'ms200', 'outage_s': (4.0, 5.5)},
     'underconstrained': {'profile': 'ms200', 'blind_sectors_deg': ((-180.0, -20.0),
                                                                    (20.0, 180.0))},
+    # Only the side sectors: from the start, both visible walls are parallel
+    'parallel_only': {'profile': 'ms200', 'blind_sectors_deg': ((-180.0, -110.0),
+                                                                (-70.0, 70.0), (110.0, 180.0))},
     # Wider sweeps, for the full suite or targeted runs
     'noise5': {'profile': 'ms200', 'noise_std_m': 0.005},
     'noise15': {'profile': 'ms200', 'noise_std_m': 0.015},
     'dropout10': {'profile': 'ms200', 'dropout_prob': 0.10},
     'moving1': {'profile': 'ms200', 'opponents': 1, 'moving': True},
+    'blackout01': {'profile': 'ms200', 'outage_s': (4.0, 4.1)},
+    'blackout025': {'profile': 'ms200', 'outage_s': (4.0, 4.25)},
     'blackout05': {'profile': 'ms200', 'outage_s': (4.0, 4.5)},
     'blackout10': {'profile': 'ms200', 'outage_s': (4.0, 5.0)},
 }
@@ -429,6 +442,7 @@ SUITES = {
     'quick': {'scenarios': ['ideal', 'ms200', 'noise30', 'dropout30', 'static1', 'static3',
                             'moving3', 'combined', 'nearwall3', 'blackout',
                             'underconstrained'],
+              'motions': ['stationary', 'forward', 'strafe', 'rotate'],
               'seeds': [1, 2, 3]},
 }
 
@@ -470,6 +484,8 @@ def command_at(motion, t):
 
 
 _WORKER = {}
+# Benchmark-only overrides of localisation.yaml, {(section, key): value}, set before forking
+OVERRIDES = {}
 
 
 def _worker_state():
@@ -481,20 +497,28 @@ def _worker_state():
         arena = load_arena_frame()
         sensors = load_sensor_config()
         translation, rotation = lidar_mount(sensors)
+        config = load_localisation_config()
+        for (section, key), value in OVERRIDES.items():
+            if key not in config.get(section, {}):
+                raise ValueError(f'unknown setting {section}.{key}')
+            config[section][key] = value
         _WORKER.update(
             arena=arena, walls=world.load('competition_arena')['segments'],
             footprint=tuple(sensors['robot']['footprint_m']),
             lidar=(translation[:2], rotation[2]),
-            setup=tracking_setup(arena, sensors, load_localisation_config(),
-                                 load_match_config()))
+            setup=tracking_setup(arena, sensors, config, load_match_config()))
     return _WORKER
 
 
-# One deterministic trial: (scenario, start, motion, seed, duration) -> per-scan rows
+# Ablations enforce a prefix of tracking.CHECKS: E0 none (the baseline) ... E4 all (the node)
+CONFIGS = ('E0', 'E1', 'E2', 'E3', 'E4')
+
+
+# One deterministic trial: (scenario, start, motion, seed, duration, config) -> per-scan rows
 def run_trial(trial):
     import random
     from localisation.scan_matcher import preprocess_scan, wall_residuals
-    from localisation.tracking import localise_scan
+    from localisation.tracking import CHECKS, TrackState, assess, localise_scan, next_state
     from robot_sim.collision import motion_collides
     from robot_sim.dynamics import (Opponent, OpponentConfig, arena_bounds, integrate_pose,
                                     opponent_segments, pose_is_clear, spawn_opponents,
@@ -502,7 +526,8 @@ def run_trial(trial):
     from robot_sim.lidar import (apply_sensor_errors, beam_angles, lidar_world_pose,
                                  simulate_ranges)
 
-    scenario, start, motion_name, seed, duration = trial
+    scenario, start, motion_name, seed, duration, config_name = trial
+    enforce = CHECKS[:CONFIGS.index(config_name)]
     spec = SCENARIOS[scenario]
     state = _worker_state()
     arena, walls, footprint, setup = (state['arena'], state['walls'], state['footprint'],
@@ -538,7 +563,7 @@ def run_trial(trial):
     motion = MOTIONS[motion_name]
     outage = spec.get('outage_s')
     min_wall = int(setup.config['scan_matching']['min_inliers_per_wall'])
-    previous = None
+    track = TrackState()
     rows = []
 
     for k in range(round(duration / dt) + 1):
@@ -570,34 +595,43 @@ def run_trial(trial):
                             setup.usable_sector, model.range_min, model.range_max),
             pose, setup.walls, min_wall, wall_residuals)
 
+        initialising, lost_before = track.pose is None, track.lost
         began = time.perf_counter()
         try:
-            result, points = localise_scan(setup, previous, ranges, -math.pi, increment,
+            result, points = localise_scan(setup, track.pose, ranges, -math.pi, increment,
                                            model.range_min, model.range_max)
+            matched = time.perf_counter()
+            assessment = assess(setup, result, track, t, ranges, -math.pi, increment,
+                                model.range_min, model.range_max, enforce)
+            track = next_state(track, result, assessment, t, enforce)
         except (ValueError, TypeError, ArithmeticError) as error:
-            result, points = None, 0
+            result, points, assessment = None, 0, None
+            matched = time.perf_counter()
             reason = str(error)
-        processing_ms = (time.perf_counter() - began) * 1e3
+        done = time.perf_counter()
 
         row = {'scenario': scenario, 'start': start, 'motion': motion_name, 'seed': seed,
-               't': round(t, 6), 'initialising': previous is None,
+               'config': config_name, 't': round(t, 6), 'initialising': initialising,
+               'lost_before': lost_before, 'outage': bool(outage and outage[0] <= t < outage[1]),
                'true_x': pose[0], 'true_y': pose[1], 'true_yaw_deg': math.degrees(pose[2]),
                'occluded_fraction': occluded, 'observable': observable, 'point_count': points,
-               'processing_ms': processing_ms}
+               'processing_ms': (done - began) * 1e3, 'matching_ms': (matched - began) * 1e3,
+               'checks_ms': (done - matched) * 1e3}
         if result is None:
             row.update(valid=False, reason=reason, pos_err_m=math.nan, yaw_err_deg=math.nan)
         else:
             ex, ey, eyaw = result.pose
             supported = sum(n >= min_wall for n in result.wall_inliers.values())
-            row.update(valid=result.valid, reason=result.reason, est_x=ex, est_y=ey,
+            row.update(valid=assessment.valid, reason=assessment.reason,
+                       matcher_valid=result.valid, est_x=ex, est_y=ey,
                        est_yaw_deg=math.degrees(eyaw),
                        pos_err_m=math.hypot(ex - pose[0], ey - pose[1]),
                        yaw_err_deg=math.degrees(abs(wrap(eyaw - pose[2]))),
                        rms_error_m=result.rms_error_m, inlier_count=result.inlier_count,
                        supported_walls=supported, iterations=result.iterations,
-                       **{f'inliers_{w}': n for w, n in result.wall_inliers.items()})
-            if result.valid:
-                previous = result.pose
+                       **{f'inliers_{w}': n for w, n in result.wall_inliers.items()},
+                       **{f'check_{c}': ok for c, ok in assessment.passed.items()},
+                       **assessment.details)
         rows.append(row)
 
     return rows
@@ -615,7 +649,7 @@ def _observable(points, truth, walls, min_points, wall_residuals):
 
 def _trial_summary(rows):
     spec = SCENARIOS[rows[0]['scenario']]
-    summary = {k: rows[0][k] for k in ('scenario', 'start', 'motion', 'seed')}
+    summary = {k: rows[0][k] for k in ('scenario', 'start', 'motion', 'seed', 'config')}
     summary.update(summarise(rows, spec.get('outage_s')))
     summary['max_occluded_fraction'] = max(r['occluded_fraction'] for r in rows)
     return summary
@@ -625,30 +659,100 @@ def _fmt(value, digits):
     return '–' if value != value else f'{value:.{digits}f}'
 
 
-# Pooled per-scenario table, in the order the scenarios ran
+# The most common reasons for rejecting a scan, as 'reason n; reason n'
+def _reasons(rows, top=3):
+    counts = {}
+    for r in rows:
+        if not r['valid']:
+            counts[r['reason']] = counts.get(r['reason'], 0) + 1
+    return '; '.join(f'{k} {n}' for k, n in sorted(counts.items(), key=lambda kv: -kv[1])[:top])
+
+
+def _row_cells(rows, ts):
+    m = summarise(rows)
+    gross_trials = sum(t['false_valid'] > 0 for t in ts)
+    recovered = [t for t in ts if 'recovered' in t]
+    times = [t['recovery_s'] for t in recovered if t['recovered']]
+    return (f"| {len(ts)} | {m['scans']} | {100 * m['coverage']:.1f}% | "
+            f"{100 * m['accurate_coverage']:.1f}% | {sum(t['init_success'] for t in ts)}/{len(ts)} | "
+            f"{_fmt(1e3 * m['pos_rmse'], 1)} / {_fmt(1e3 * m['pos_p95'], 1)} | "
+            f"{_fmt(m['yaw_rmse'], 3)} / {_fmt(m['yaw_p95'], 3)} | {m['false_valid']} | "
+            f"{gross_trials}/{len(ts)} | {m['false_invalid']} | "
+            + (f"{len(times)}/{len(recovered)}, ≤ {_fmt(max(times), 2)} s | " if times else
+               (f'0/{len(recovered)} | ' if recovered else '– | '))
+            + f"{_reasons(rows) or '–'} |")
+
+
+TABLE_HEAD = ('| Trials | Scans | Valid | Accurate valid | Init | Pos RMSE / p95 mm | '
+              'Yaw RMSE / p95 ° | Gross false-valid scans | Trials with gross | '
+              'False invalid | Recovered | Rejection reasons |')
+
+
+# Pooled per-scenario and per-configuration table, in the order the trials ran
 def scenario_table(all_rows, trials):
-    lines = ['| Scenario | Trials | Scans | Valid | Init OK | Pos RMSE mm | Pos p95 mm | '
-             'Pos max mm | Yaw RMSE ° | Yaw p95 ° | Yaw max ° | In spec | Out of spec | '
-             'False valid | False invalid | Observable | Valid when observable | '
-             'Valid unobservable | Longest gap s | Recovery s | Proc p95 ms |',
-             '|' + '---|' * 21]
-    for scenario in dict.fromkeys(t['scenario'] for t in trials):
-        rows = [r for r in all_rows if r['scenario'] == scenario]
-        ts = [t for t in trials if t['scenario'] == scenario]
-        m = summarise(rows)
-        recovery = [t['recovery_s'] for t in ts if 'recovery_s' in t]
-        gaps = [t['longest_gap_s'] for t in ts if t['longest_gap_s'] == t['longest_gap_s']]
-        lines.append(
-            f"| {scenario} | {len(ts)} | {m['scans']} | {100 * m['coverage']:.1f}% | "
-            f"{sum(t['init_success'] for t in ts)}/{len(ts)} | "
-            f"{_fmt(1e3 * m['pos_rmse'], 1)} | {_fmt(1e3 * m['pos_p95'], 1)} | "
-            f"{_fmt(1e3 * m['pos_max'], 1)} | {_fmt(m['yaw_rmse'], 3)} | "
-            f"{_fmt(m['yaw_p95'], 3)} | {_fmt(m['yaw_max'], 2)} | {m['in_spec']} | "
-            f"{m['out_of_spec']} | {m['false_valid']} | {m['false_invalid']} | "
-            f"{100 * m['observable'] / m['scans']:.1f}% | "
-            f"{_fmt(100 * m['observable_coverage'], 1)}% | {m['valid_unobservable']} | "
-            f"{_fmt(max(gaps), 2) if gaps else '–'} | "
-            f"{_fmt(max(recovery), 2) if recovery else '–'} | {_fmt(m['proc_p95_ms'], 1)} |")
+    lines = ['| Scenario | Config ' + TABLE_HEAD, '|' + '---|' * 14]
+    keys = list(dict.fromkeys((t['scenario'], t['config']) for t in trials))
+    for scenario, config in keys:
+        rows = [r for r in all_rows if (r['scenario'], r['config']) == (scenario, config)]
+        ts = [t for t in trials if (t['scenario'], t['config']) == (scenario, config)]
+        lines.append(f'| {scenario} | {config} ' + _row_cells(rows, ts))
+    return '\n'.join(lines)
+
+
+# Every scenario of the run pooled, one line per configuration
+def config_table(all_rows, trials):
+    lines = ['| Config ' + TABLE_HEAD, '|' + '---|' * 13]
+    for config in dict.fromkeys(t['config'] for t in trials):
+        lines.append(f'| {config} ' + _row_cells([r for r in all_rows if r['config'] == config],
+                                                 [t for t in trials if t['config'] == config]))
+    return '\n'.join(lines)
+
+
+# Which checks would have rejected the baseline's gross false-valid scans. Checks are
+# evaluated along E0's own trajectory, so after E0 accepts a wrong pose the continuity check
+# compares with that wrong pose; the onset of each episode is the fair comparison.
+def attribution_table(all_rows):
+    from localisation.tracking import CHECKS
+    e0 = [r for r in all_rows if r['config'] == 'E0']
+    gross_rows, onsets = [], []
+    previous = {}
+    for r in e0:
+        key = (r['scenario'], r['start'], r['motion'], r['seed'])
+        bad = r['valid'] and gross(r)
+        if bad:
+            gross_rows.append(r)
+            if not previous.get(key):
+                onsets.append(r)
+        previous[key] = bad
+    if not gross_rows:
+        return 'No gross false-valid scans in E0.'
+    lines = ['| Scenario | | Count | ' + ' | '.join(f'{c} rejects' for c in CHECKS)
+             + ' | Any rejects |', '|' + '---|' * (len(CHECKS) + 4)]
+    for scenario in dict.fromkeys(r['scenario'] for r in gross_rows):
+        for label, group in (('scans', gross_rows), ('onsets', onsets)):
+            rs = [r for r in group if r['scenario'] == scenario]
+            fails = [sum(not r[f'check_{c}'] for r in rs) for c in CHECKS]
+            caught = sum(any(not r[f'check_{c}'] for c in CHECKS) for r in rs)
+            lines.append(f'| {scenario} | E0 gross {label} | {len(rs)} | '
+                         + ' | '.join(map(str, fails)) + f' | {caught} |')
+    return '\n'.join(lines)
+
+
+# Processing time per configuration: first-scan initialisation, then tracking
+def latency_table(all_rows):
+    lines = ['| Config | Init p50 / p95 / max ms | Tracking p50 / p95 / max ms | '
+             'Checks p50 / p95 ms |', '|---|---|---|---|']
+    for config in dict.fromkeys(r['config'] for r in all_rows):
+        rs = [r for r in all_rows if r['config'] == config]
+        init = [r['processing_ms'] for r in rs if r['initialising']]
+        track = [r['processing_ms'] for r in rs if not r['initialising']]
+        checks = [r['checks_ms'] for r in rs]
+
+        def triple(v):
+            return (f'{percentile(v, 0.5):.1f} / {percentile(v, 0.95):.1f} / {max(v):.1f}'
+                    if v else '–')
+        lines.append(f'| {config} | {triple(init)} | {triple(track)} | '
+                     f'{percentile(checks, 0.5):.1f} / {percentile(checks, 0.95):.1f} |')
     return '\n'.join(lines)
 
 
@@ -678,7 +782,9 @@ def offline_main(argv):
     parser.add_argument('--suite', choices=sorted(SUITES), default='quick')
     parser.add_argument('--scenarios', help='comma-separated, instead of the suite\'s')
     parser.add_argument('--starts', default=','.join(STARTS))
-    parser.add_argument('--motions', default=','.join(MOTIONS))
+    parser.add_argument('--motions', help='comma-separated, instead of the suite\'s')
+    parser.add_argument('--configs', default='E4',
+                        help=f"comma-separated from {','.join(CONFIGS)}; E4 is the node")
     parser.add_argument('--seeds', help='comma-separated, instead of the suite\'s')
     parser.add_argument('--duration', type=float, default=DURATION_S,
                         help='seconds per trial; motions end stationary')
@@ -688,18 +794,28 @@ def offline_main(argv):
         '/ws/log/localisation_benchmark', time.strftime('%Y%m%d-%H%M%S')))
     parser.add_argument('--revision', help='code revision to record (default: git, if available)')
     parser.add_argument('--no-scans-csv', action='store_true', help='skip the per-scan CSV')
+    parser.add_argument('--set', action='append', default=[], metavar='SECTION.KEY=VALUE',
+                        help='override a localisation.yaml value for this run only')
     args = parser.parse_args(argv)
+    import yaml
+    for item in args.set:
+        name, _, value = item.partition('=')
+        section, _, key = name.partition('.')
+        OVERRIDES[(section, key)] = yaml.safe_load(value)
 
     suite = SUITES[args.suite]
     scenarios = args.scenarios.split(',') if args.scenarios else suite['scenarios']
     seeds = [int(s) for s in args.seeds.split(',')] if args.seeds else suite['seeds']
-    starts, motions = args.starts.split(','), args.motions.split(',')
-    for name, known in ((scenarios, SCENARIOS), (starts, STARTS), (motions, MOTIONS)):
+    starts = args.starts.split(',')
+    motions = args.motions.split(',') if args.motions else suite['motions']
+    configs = args.configs.split(',')
+    for name, known in ((scenarios, SCENARIOS), (starts, STARTS), (motions, MOTIONS),
+                        (configs, CONFIGS)):
         unknown = set(name) - set(known)
         if unknown:
             parser.error(f'unknown {sorted(unknown)}; known: {sorted(known)}')
-    trials = [(sc, st, mo, se, args.duration) for sc in scenarios for st in starts
-              for mo in motions for se in seeds]
+    trials = [(sc, st, mo, se, args.duration, co) for sc in scenarios for co in configs
+              for st in starts for mo in motions for se in seeds]
 
     os.makedirs(args.out, exist_ok=True)
     began = time.time()
@@ -713,18 +829,20 @@ def offline_main(argv):
 
     all_rows = [r for rows in results for r in rows]
     summaries = [_trial_summary(rows) for rows in results]
-    table = scenario_table(all_rows, summaries)
+    table = '\n\n'.join((scenario_table(all_rows, summaries),
+                         config_table(all_rows, summaries),
+                         attribution_table(all_rows), latency_table(all_rows)))
 
-    import yaml
     state = _worker_state()
     with open(os.path.join(args.out, 'run.yaml'), 'w', encoding='utf-8') as f:
         yaml.safe_dump({
             'revision': _revision(args.revision), 'suite': args.suite, 'jobs': args.jobs,
             'wall_time_s': round(elapsed, 1), 'trials': len(trials), 'scans': len(all_rows),
-            'duration_s': args.duration, 'seeds': seeds, 'starts': {s: list(STARTS[s]) for s in starts},
+            'duration_s': args.duration, 'configs': configs, 'seeds': seeds, 'starts': {s: list(STARTS[s]) for s in starts},
             'motions': {m: _plain(MOTIONS[m]) for m in motions},
             'scenarios': {s: _plain(SCENARIOS[s]) for s in scenarios},
             'localisation': state['setup'].config,
+            'overrides': [f'{s}.{k}={v}' for (s, k), v in OVERRIDES.items()],
             'criteria': {'spec_position_m': SPEC_POSITION_M, 'spec_heading_deg': SPEC_HEADING_DEG,
                          'gross_position_m': GROSS_POSITION_M,
                          'gross_heading_deg': GROSS_HEADING_DEG, 'init_window_s': INIT_WINDOW_S},

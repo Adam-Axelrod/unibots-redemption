@@ -81,3 +81,27 @@ def test_command_schedule():
     assert command_at(motion, 0.5) == (0.1, 0.0, 0.0)
     assert command_at(motion, 1.0) == (0.0, 0.2, 0.0)
     assert command_at(motion, 3.5) == (0.0, 0.0, 0.0)
+
+
+def test_rejection_reasons_ranked():
+    from benchmark_localisation import _reasons
+    rows = [_row(0, False, reason='lost'), _row(1, False, reason='lost'),
+            _row(2, False, reason='range check failed'), _row(3, True)]
+
+    assert _reasons(rows) == 'lost 2; range check failed 1'
+
+
+# Onsets are the first gross scan of each episode within a trial
+def test_attribution_counts_onsets():
+    from benchmark_localisation import attribution_table
+
+    def r(t, valid, pos, feasible=True):
+        return {**_row(t, valid, pos=pos), 'config': 'E0', 'scenario': 'x', 'start': 'n',
+                'motion': 'm', 'seed': 1, 'check_feasibility': feasible, 'check_range': True,
+                'check_observability': True, 'check_continuity': True}
+    rows = [r(0, True, 0.2, feasible=False), r(1, True, 0.3), r(2, True, 0.01),
+            r(3, True, 0.2, feasible=False)]
+    lines = attribution_table(rows).splitlines()
+
+    assert '| x | E0 gross scans | 3 | 2 | 0 | 0 | 0 | 2 |' in lines
+    assert '| x | E0 gross onsets | 2 | 2 | 0 | 0 | 0 | 2 |' in lines
