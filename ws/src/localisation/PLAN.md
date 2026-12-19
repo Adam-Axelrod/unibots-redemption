@@ -19,7 +19,7 @@ Out of scope: SLAM or map learning, changes to Jack's or Adam's navigation code,
                  robot_sim (simulation only)                        localisation
  /cmd_vel ──► sim_node ── dynamics.py: our robot, opponents ──┐
                  │        lidar.py: raycast walls + opponents  │
-                 ├── /scan ─────────────────────────────────────┼──► localisation_node ── tracking.py ── scan_matcher.py
+                 ├── /scan ─────────────────────────────────────┼──► localisation_node ── tracking.py ── scan_matcher.py, validation.py
                  ├── /odom (= truth for now; may drift later)   │        ├── /localisation/pose, /localisation/valid
                  └── /sim/ground_truth ── scoring only ─────────┘        └── /localisation/diagnostics (per scan)
                                                 │                                    │
@@ -28,7 +28,7 @@ Out of scope: SLAM or map learning, changes to Jack's or Adam's navigation code,
 ```
 
 - The estimator knows the walls only. Opponent poses and `/sim/ground_truth` reach the browser and the benchmark, never the estimator or any robot node.
-- `tracking.py` holds the node's per-scan logic (prior until the first valid match, then the last accepted pose), so the offline benchmark runs exactly the node's estimator.
+- `tracking.py` holds the node's per-scan logic: match from the prior until the first acceptance, then from the last accepted pose; check the candidate (`validation.py`); store it only if accepted. The offline benchmark runs exactly this, with a chosen subset of checks for ablations.
 - The offline benchmark uses truth for scoring and for an evaluation-only *observable* label (§ Benchmark methodology).
 
 ## 4. Verified repository and upstream integration status
@@ -100,16 +100,64 @@ The baseline is far more precise than needed in benign conditions, but its **val
 3. **No recovery after a long translation.** After 0.3–0.45 m of forward travel without returns, the estimate never became valid again (safe, but lost).
 4. **Underconstrained views.** With only ±20° visible, valid estimates appeared when the sector crossed a corner after a long invalid period, all at the 90°-rotated pose.
 
-No in-spec estimate was rejected in any scenario: validity is too permissive, not too strict. Milestone E is justified, starting with consistency checks rather than a new optimiser.
+No in-spec estimate was rejected in any scenario: validity is too permissive, not too strict. Milestone E was approved as validation only: no refit, prediction or fusion.
 
-## Milestone E — Model-aware occlusion rejection (next)
+## Milestone E — Model-aware pose validation (complete)
 
-- **E1 Predicted wall ranges.** For candidate `q`, raycast each used beam from the mounted LiDAR to the first wall, `r_wall(q, α)`, and classify returns as wall-consistent, short (possible foreground), long (inconsistent with `q`) or missing. Check footprint containment of `q`.
-- **E2 Hybrid classification and refitting.** Gauss–Newton candidates as now, then refit on wall-consistent points only; never a universal near-range cutoff. Guard against "everything is occluded".
-- **E3 Observability and uncertainty.** Validity from support on both wall directions and the information matrix; any covariance is approximate local uncertainty, not a calibrated posterior. A lost-state rule (time since last valid, motion since) so a stale prior cannot re-acquire a symmetric pose as valid.
-- **E4 Held-out comparison.** Paired against the baseline on the same seeds, with new held-out seeds; targets in § Acceptance criteria.
+The Gauss–Newton matcher is unchanged. Each candidate it returns is checked, never moved, and accepted only if every check passes (`validation.py`, `tracking.assess`); a rejected candidate never becomes the stored pose. The checks were added in this order, which defines the ablations:
 
-Start with E1 and E3 as validation only, measured on the 60 s moving-opponent, blackout and underconstrained sets, before any refit.
+- **E1 Physical feasibility.** The rotated footprint must lie inside the arena, within 0.03 m; contact at the nominal start is legal.
+- **E2 Predicted-range verification.** For each usable beam, the range from the mounted LiDAR (translation and yaw) to the first wall at the candidate is predicted and compared with the measurement. Tolerance `(0.05 m + 0.02 × range) / cos(incidence)`, incidence capped at 80°. Returns are *wall-consistent*, *short* (possible foreground: never forced onto a wall), *long* (contradicts the candidate) or *missing* (neutral). Accept only with at least 30 and at least 50% of measured returns consistent, and at most max(5, 5%) long, so an isolated long return does not invalidate a pose.
+- **E3 Observability.** Information matrix from the wall-consistent returns with the existing point-to-wall Jacobian, yaw scaled by 1 m per radian. Accept only with two non-parallel walls of at least 10 consistent returns each and a smallest eigenvalue of at least 5. Approximate 1-sigma (assuming 0.01 m range noise) are reported in the diagnostics; they are not a calibrated posterior, and the published covariance is unchanged.
+- **E4 Continuity and lost state.** Before the first acceptance the candidate must lie in the `match.yaml` start region (3 sigma of `initial_pose_sigma`, lateral within the legal span). After it, translation and heading change since the last accepted pose must be within `1.0 m/s` and `240°/s` times the gap, plus 0.05 m and 5°. Once `240°/s × gap + 5°` reaches 45°, half the arena's 90° symmetry, or the gap exceeds `lost_after_s` (0.5 s), a rotated pose can no longer be ruled out: the estimator is **lost** and stays invalid. There is no global recovery. At 240°/s this happens after 0.167 s, so one missed scan is tolerated and two are not.
+
+The bounds are provisional: 1 m/s and 4 rad/s are `fast_sweep`'s limits. Diagnostics now carry each check's result, the return counts, the smallest information eigenvalue, the approximate sigmas, the gap and jumps, and whether the estimator is lost; `valid` is the final decision and `matcher_valid` the matcher's.
+
+**Method.** Failures were characterised first from the saved baseline. Every moving-opponent gross scan lay outside the arena along the robot's forward axis; every scan-loss and ±20° gross scan was a 90° symmetric lock. Thresholds were developed on development seeds only (quick seeds 1–3, 60 s seeds 1–10). There, good and gross candidates separate cleanly: consistent fraction p1 0.63 against p50 0.13, at most 6 long returns against a median of 111, and smallest eigenvalue p1 12.8 against p95 6.1. The eigenvalue threshold moved from 10 to 5 to stop rejecting accurate candidates. Evaluation used untouched seeds: quick 31–33, 60 s 101–120, targeted 41–43. E0 reproduces the `04daed5` baseline trial for trial.
+
+### Held-out results, revision `bd54156` (784 trials)
+
+| Set | Config | Valid | Accurate valid | Pos RMSE / p95 mm | Yaw RMSE / p95 ° | Gross scans | Trials with gross | False invalid | Recovered outages |
+|---|---|---|---|---|---|---|---|---|---|
+| Quick suite (264 trials) | E0 | 89.2% | 87.5% | 121 / 11.8 | 10.5 / 0.46 | 588 | 14 | 2 | 12/24 |
+| | E1 | 89.1% | 87.6% | 120 / 11.4 | 10.5 / 0.45 | 511 | 12 | 2 | 12/24 |
+| | E2 | 89.0% | 87.6% | 120 / 11.4 | 10.5 / 0.45 | 510 | 12 | 12 | 12/24 |
+| | E3 | 88.9% | 87.5% | 118 / 11.4 | 10.3 / 0.44 | 492 | 6 | 46 | 12/24 |
+| | **E4** | 83.5% | 83.4% | 5.3 / 10.1 | 0.18 / 0.38 | **0** | **0** | 1700 | 0/24 |
+| 60 s, moving opponents, still at the start or mid-arena (160 trials) | E0 | 99.8% | 98.0% | 50 / 12.3 | 0.17 / 0.36 | 1250 | 22 | 3 | – |
+| | E1 | 99.1% | 98.8% | 5.1 / 9.8 | 0.16 / 0.33 | 3 | 1 | 11 | – |
+| | E2 | 99.0% | 98.8% | 5.1 / 9.8 | 0.16 / 0.33 | 3 | 1 | 59 | – |
+| | E3 | 99.0% | 98.7% | 5.0 / 9.8 | 0.16 / 0.33 | 0 | 0 | 90 | – |
+| | **E4** | 83.2% | 83.1% | 4.1 / 8.1 | 0.15 / 0.29 | **0** | **0** | 18138 | – |
+| Targeted: outages 0.1–1.5 s, rotation at 0.5–3 rad/s, translation, near-wall, ±20°, parallel walls only, combined (360 trials) | E0 | 77.0% | 70.5% | 324 / 1064 | 33.8 / 90.0 | 3482 | 70 | 4 | 132/180 |
+| | E1 | 76.9% | 70.5% | 324 / 1064 | 33.8 / 90.0 | 3470 | 70 | 4 | 132/180 |
+| | E2 | 76.9% | 70.6% | 318 / 1064 | 32.2 / 90.0 | 3410 | 59 | 5 | 132/180 |
+| | E3 | 76.1% | 70.2% | 312 / 1063 | 31.7 / 90.0 | 3206 | 36 | 123 | 132/180 |
+| | **E4** | 46.9% | 46.9% | 5.6 / 11.8 | 0.17 / 0.36 | **0** | **0** | 8873 | 0/180 |
+
+*Accurate valid* is in-spec valid scans over all scans, so rejecting more cannot raise it. *False invalid* counts rejected observable scans whose candidate was in spec; with E4 most are scans after the estimator became lost, when a stationary robot's candidate is still accurate. E0's "recovered" outages include trials where it later locked onto a rotated pose.
+
+The same picture holds on the repeated original seeds: quick suite 683 gross scans in 15 trials for E0, none for E4; 60 s moving opponents (seeds 1–20) 1234 gross scans in 20 of 80 trials for E0, none for E1–E4, at 98.6% (E1–E3) and 86.6% (E4) valid.
+
+**What rejects what** (checks evaluated in shadow on E0's own trajectory; episode onsets are the fair comparison, because after E0 accepts a wrong pose, continuity compares with that wrong pose): every moving-opponent onset at the start fails feasibility and range consistency, and most fail observability (moving1 8/8/6, moving3 33/33/28 onsets, seeds 1–20); the mid-arena moving-opponent failure (3 scans, 1 trial) passes E1 and E2 and is caught by observability; every ±20° onset (11/11) and parallel-wall onset (65/65) fails observability; symmetric locks after scan loss pass E1–E3 and only continuity rejects them, after which the estimator is lost.
+
+**Availability per scenario, E4, held out.** Ideal, `ms200`, 30 mm noise, 30% dropout, one and three still opponents, near-wall opponents: 100%. Combined (12 s): 88–99%. One moving opponent, 60 s: 92.8% still at the start, 97.1% mid-arena. Three moving, 60 s: 65.0% at the start, 78.0% mid-arena. Any outage of two or more scans (0.1 s and longer): lost for the rest of the trial, 0 of 180 recovered. ±20° and parallel-only: invalid, as intended.
+
+**Sensitivity to the turn-rate bound** (E4, held out). At 90°/s instead of 240°/s: targeted 53.4% valid with 60/180 outages recovered (0.1 s and 0.25 s), 60 s moving 86.6%, still no gross scans. 90°/s is below what `fast_sweep` commands, so it is not a safe default; the absence of errors there is not proof of safety.
+
+**Live ROS** (`ms200`, laptop, quiet machine). Ideal and `ms200` circuits COMPLETE 7/7 with no collisions and unchanged accuracy (`ms200` RMSE 2.0 mm). With three moving opponents (seeds 1–3) and one (seed 4), every route ended in a latched "obstacle in the path" abort, with no collisions and no false-valid scans. Stationary for 60 s with three moving opponents: seed 1 fully valid; seeds 2 and 3 became lost after about 2 s and 6 s and stayed invalid (3.8% and 9.8% valid). Before validation, seed 2 slid 1.29 m. Truth pairing: ideal scans 3284/3284 at the identical truth stamp; `ms200` scans pair with truth held at most 2.2 ms, exact because the pose is constant between steps.
+
+**Cost** (single process, laptop). The checks add 1.1 ms p50 and 1.6 ms p95 per scan. Tracking totals 5.3 ms p50, 9.3 ms p95, 19.7 ms max; first-scan initialisation 37 ms p50, 53 ms max. That is well within the 80 ms scan period, so `_closest_wall` was not optimised. Pi 5 not measured.
+
+### Conclusion
+
+Validation alone achieves the reliability target: no gross false-valid estimate in 784 held-out trials, or on the repeated original seeds and live runs, with nominal accuracy unchanged. It does not achieve availability. E1–E3 already remove every moving-opponent failure at about 99% availability, but only the lost rule stops symmetric re-acquisition after scan loss, and because rotation cannot be bounded without a rotation measurement, the rule makes the estimator permanently lost after two consecutive rejections. Three moving opponents then cut availability to 65–78% over 60 s, and any outage of two or more scans ends localisation for the match.
+
+So hybrid refitting and continuous tracking are justified, for availability rather than safety:
+
+1. **Bounded rotation during gaps** is the larger gain. A gyro (the board's ICM42670P) would let continuity tolerate longer gaps safely. This needs separate approval, because fusion has been out of scope.
+2. **Hybrid refitting** on wall-consistent returns would make fewer rejections when opponents are close, and so fewer transitions to lost.
+3. **Local recovery** from lost is possible only where continuity or another measurement bounds the heading. The square's symmetry rules out LiDAR-only global recovery.
 
 ## Milestone F — Continuous LiDAR-only tracking (later)
 
@@ -118,7 +166,7 @@ Start with E1 and E3 as validation only, measured on the 60 s moving-opponent, b
 - **F3 Invalidity and local recovery.** Explicit stale state; local recovery only where continuity supports it, never global claims against the 90° symmetry.
 - **F4 Optional de-skewing.**
 
-The unused `tracking` and `imu_fusion` sections of `localisation.yaml` should become meaningful in E3/F2 or be removed.
+`tracking` settings are now used by E4; the unused `imu_fusion` section was removed.
 
 ## Milestone G — Physical validation (later)
 
@@ -131,16 +179,19 @@ No physical motion without separate approval.
 
 ## Acceptance criteria
 
-| Criterion | Target | Baseline (unchanged estimator) |
-|---|---|---|
-| Ideal simulation | no regression | 0 error, 100% valid |
-| Initialisation | ≥ 95% in representative conditions | 100% (240/240) outside the underconstrained set |
-| Accuracy when observable | position p95 < 3 cm, heading p95 < 3° | met in every pooled scenario except where gross errors dominate |
-| Gross false-valid (> 10 cm or > 5°) | none in the underconstrained suite, none expected elsewhere | **fails**: underconstrained 51 scans; moving opponents 12–38% of 60 s trials; symmetric re-acquisition |
-| Throughput | sustain 12.5 Hz; p95 < 40 ms on the Pi 5 (provisional) | laptop p95 7–10 ms tracking; Pi 5 not measured |
-| Invalidation and recovery | reliable and bounded | 0.5 s outage: recovered; ≥ 1 s while moving: lost or wrong |
-| Simulated bodies | no collisions or overlaps | none observed |
-| Waypoint controller | latched aborts preserved | preserved |
+| Criterion | Target | Baseline (E0) | Validated (E4) |
+|---|---|---|---|
+| Ideal and nominal `ms200` | no regression | 0 error; RMSE 1.6 mm | identical |
+| Initialisation | ≥ 95% in representative conditions | 100% outside the underconstrained set | 100% (unchanged) |
+| Accuracy of accepted estimates | position p95 < 3 cm, heading p95 < 3° | met except where gross errors dominate | **met** everywhere: p95 ≤ 11.8 mm, ≤ 0.38° |
+| Gross false-valid (> 10 cm or > 5°) | zero in the targeted suite | fails: 5%, 14% and 19% of trials in the three held-out sets | **zero** in 784 held-out trials |
+| Availability with sufficient wall visibility | ≥ 95% | 98–100% | **met** without moving opponents (100%); **fails** with them: 65–97% over 60 s, 88% over 12 s with three |
+| Underconstrained and ambiguous scans | rejected | accepted at 90° | **rejected** |
+| Stale estimates | never reused as fresh | not reused | not reused; rejected candidates never stored |
+| Recovery after outage | bounded | wrong after ≥ 1 s while turning | **none**: lost after two missed scans |
+| Throughput | sustain 12.5 Hz; p95 < 40 ms on the Pi 5 | laptop p95 9.3 ms | laptop p95 9.3 ms (+1.6 ms for checks); Pi 5 not measured |
+| Simulated bodies | no collisions or overlaps | none | none |
+| Waypoint controller | latched aborts preserved | preserved | preserved |
 
 Accuracy is always reported with valid coverage. Controller stopping error is reported separately from estimation error.
 
@@ -192,4 +243,7 @@ Tracking p50 2.4 ms (ideal) and 3.9 ms (`ms200`), p95 3.8 and 7.0 ms, at most 15
 - Opponents move one at a time per step, swept at 1 cm; they never push each other.
 - Live opponent runs are not deterministic; offline trials are.
 - The near-wall placements and outage windows are single configurations, not sweeps.
-- Open: whether E's first step is validation only or validation plus refit; the lost-state rule and its time and distance limits; whether to keep or remove the unused `tracking` and `imu_fusion` settings; how to reconcile PR #20's interfaces before the comparative experiment.
+- Validation thresholds and motion bounds are provisional and tuned in simulation; the range tolerance assumes the provisional 10 mm noise and a ±5 cm wall-length tolerance.
+- The lost state is permanent within a run; nothing restarts localisation except restarting the node.
+- E0's continuity attribution is evaluated along E0's trajectory, so only episode onsets compare fairly.
+- Open: approval for gyro-bounded continuity (fusion), and whether to start hybrid refitting first; the turn-rate bound to use when the active controller is slower than `fast_sweep`; how to reconcile PR #20's interfaces before the comparative experiment.
