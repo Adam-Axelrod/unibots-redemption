@@ -18,6 +18,14 @@ from localisation.scan_matcher import ScanMatchResult
 
 
 ESTIMATED_POSE = (0.12, -1.10, math.radians(87.0))
+REAL_ASSESS = tracking_module.assess
+
+
+# Wiring tests accept whatever the (faked) matcher decides; enforcement is tested separately
+def _passing_assess(setup, result, state, stamp, *args, **kwargs):
+    return tracking_module.Assessment(
+        valid=result.valid, reason=result.reason,
+        passed={check: True for check in tracking_module.CHECKS}, details={'lost': False})
 
 
 # Create an isolated ROS node with mocked publishers and subscriptions
@@ -50,6 +58,8 @@ def node_harness(monkeypatch):
         'create_subscription',
         create_subscription,
     )
+
+    monkeypatch.setattr(tracking_module, 'assess', _passing_assess)
 
     was_running = rclpy.ok()
 
@@ -632,3 +642,37 @@ def test_diagnostics_tracking_flag(node_harness, monkeypatch):
     message = publishers['/localisation/diagnostics'][1].publish.call_args.args[0]
 
     assert {kv.key: kv.value for kv in message.status[0].values}['initialising'] == 'False'
+
+
+# With the real checks, a candidate that contradicts the scan is rejected and never stored
+def test_failed_check_rejects_candidate(node_harness, monkeypatch):
+    node, publishers, _ = node_harness
+    monkeypatch.setattr(tracking_module, 'assess', REAL_ASSESS)
+    monkeypatch.setattr(tracking_module, 'match_scan', lambda **kwargs: _make_result())
+
+    node.on_scan(_make_scan())
+    _, status, values = _diagnostics(publishers)
+
+    publishers['/localisation/pose'][1].publish.assert_not_called()
+    assert publishers['/localisation/valid'][1].publish.call_args.args[0].data is False
+    assert node.previous_pose is None
+    assert values['matcher_valid'] == 'True' and values['valid'] == 'False'
+    assert values['check_range'] == 'False'
+    assert 'check failed' in status.message
+
+
+# A real scan at the true pose passes every check and is accepted
+def test_real_scan_accepted(node_harness, monkeypatch):
+    from robot_sim.lidar import lidar_world_pose, simulate_ranges
+    node, publishers, _ = node_harness
+    monkeypatch.setattr(tracking_module, 'assess', REAL_ASSESS)
+
+    scan = _make_scan()
+    lidar = lidar_world_pose(node.initial_pose, (0.020, 0.0), 0.0)
+    scan.ranges = simulate_ranges(lidar, 360, list(node.walls.values()), 12.0)
+    node.on_scan(scan)
+    _, status, values = _diagnostics(publishers)
+
+    assert values['valid'] == 'True', status.message
+    assert all(values[f'check_{c}'] == 'True' for c in tracking_module.CHECKS)
+    assert node.previous_pose == pytest.approx(node.initial_pose, abs=1e-6)

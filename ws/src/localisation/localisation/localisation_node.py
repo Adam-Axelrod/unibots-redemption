@@ -16,7 +16,7 @@ from std_msgs.msg import Bool
 
 from localisation.frames import load_arena_frame, load_match_config, match_pose
 from localisation.sensors import load_sensor_config
-from localisation.tracking import load_localisation_config, localise_scan, tracking_setup
+from localisation.tracking import TrackState, load_localisation_config, track_scan, tracking_setup
 
 
 # Convert configured planar uncertainty into a ROS covariance matrix
@@ -75,7 +75,7 @@ class LocalisationNode(Node):
             self.arena, self.footprint[0], self.match, 'end'
         )
 
-        self.previous_pose = None
+        self.state = TrackState()
         self.last_validity = None
 
         # These are provisional covariance values, not a fitted posterior
@@ -149,10 +149,14 @@ class LocalisationNode(Node):
             return
 
         try:
-            # Use the home-wall prior only until the first valid match
-            result, point_count = localise_scan(
+            # Matched from the home-wall prior until the first acceptance, then checked
+            # against the walls and the last accepted pose; only an accepted pose is kept
+            stamp_s = scan.header.stamp.sec + scan.header.stamp.nanosec * 1e-9
+            was_lost = self.state.lost
+            result, point_count, assessment, self.state = track_scan(
                 self.setup,
-                self.previous_pose,
+                self.state,
+                stamp_s,
                 scan.ranges,
                 scan.angle_min,
                 scan.angle_increment,
@@ -167,13 +171,17 @@ class LocalisationNode(Node):
             return
 
         self.publish_diagnostics(scan.header.stamp, received, started,
-                                 initialising, result.reason, result, point_count)
+                                 initialising, assessment.reason, result, point_count,
+                                 assessment)
 
-        if not result.valid:
-            self.publish_validity(False, result.reason)
+        if self.state.lost and not was_lost:
+            self.get_logger().error(
+                'Localisation lost: too long since the last accepted pose to rule out a '
+                'rotated pose; staying invalid')
+
+        if not assessment.valid:
+            self.publish_validity(False, assessment.reason)
             return
-
-        self.previous_pose = result.pose
 
         self.publish_pose(
             result.pose,
@@ -182,9 +190,14 @@ class LocalisationNode(Node):
 
         self.publish_validity(True)
 
+    # The last accepted pose, never a rejected candidate
+    @property
+    def previous_pose(self):
+        return self.state.pose
+
     # Publish the scan's outcome, valid or not, stamped with the scan it came from
     def publish_diagnostics(self, stamp, received, started, initialising, reason,
-                            result=None, point_count=0):
+                            result=None, point_count=0, assessment=None):
         processing_ms = (time.perf_counter() - started) * 1e3
         scan_age_ms = (received - Time.from_msg(stamp)).nanoseconds * 1e-6
 
@@ -203,10 +216,12 @@ class LocalisationNode(Node):
             status.level = DiagnosticStatus.ERROR
             values['valid'] = 'False'
         else:
-            status.level = DiagnosticStatus.OK if result.valid else DiagnosticStatus.WARN
+            valid = assessment.valid if assessment else result.valid
+            status.level = DiagnosticStatus.OK if valid else DiagnosticStatus.WARN
             x, y, yaw = result.pose
             values.update({
-                'valid': str(result.valid),
+                'valid': str(valid),
+                'matcher_valid': str(result.valid),
                 'candidate_x_m': f'{x:.6f}',
                 'candidate_y_m': f'{y:.6f}',
                 'candidate_yaw_deg': f'{math.degrees(yaw):.4f}',
@@ -216,6 +231,12 @@ class LocalisationNode(Node):
             })
             for wall, count in result.wall_inliers.items():
                 values[f'inliers_{wall}'] = str(count)
+            if assessment:
+                for check, ok in assessment.passed.items():
+                    values[f'check_{check}'] = str(ok)
+                # Approximate sigmas assume range_sigma_m; they are not a calibrated posterior
+                for key, value in assessment.details.items():
+                    values[key] = f'{value:.6g}' if isinstance(value, float) else str(value)
 
         status.values = [KeyValue(key=k, value=v) for k, v in values.items()]
 
