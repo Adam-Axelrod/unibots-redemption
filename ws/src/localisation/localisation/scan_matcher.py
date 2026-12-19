@@ -146,6 +146,16 @@ def wall_residuals(
     return residuals
 
 
+# Derivative of a point-to-wall residual with respect to x, y and yaw, for a wall
+# normal (nx, ny) and the point's offset (rx, ry) from the robot, rotated into the map
+def point_to_wall_jacobian(nx, ny, rx, ry):
+    return (
+        nx,
+        ny,
+        -nx * ry + ny * rx,
+    )
+
+
 # Calculate inlier residuals and their derivatives with respect to x, y, yaw
 def _linearise(
     points,
@@ -171,11 +181,7 @@ def _linearise(
         if abs(residual) > max_distance:
             continue
 
-        jacobian = (
-            nx,
-            ny,
-            -nx * ry + ny * rx,
-        )
+        jacobian = point_to_wall_jacobian(nx, ny, rx, ry)
 
         rows.append((name, residual, jacobian))
 
