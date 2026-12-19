@@ -263,6 +263,7 @@ def diagnostic_rows(diagnostics, truths, tolerance):
         if truth is not None:
             x, y, yaw = (float(d['candidate_x_m']), float(d['candidate_y_m']),
                          math.radians(float(d['candidate_yaw_deg'])))
+            row['truth_age_ms'] = (d['stamp'] - truth[0]) * 1e3
             row['pos_err_m'] = math.hypot(x - truth[1], y - truth[2])
             row['yaw_err_deg'] = math.degrees(abs(wrap(yaw - truth[3])))
         elif row['valid']:
@@ -349,6 +350,11 @@ def report(rec, args):
             print(f"  coverage {m['coverage']:.3f}, in spec {m['in_spec']}, "
                   f"out of spec {m['out_of_spec']}, false valid {m['false_valid']}, "
                   f"false invalid {m['false_invalid']}, longest gap {m['longest_gap_s']:.2f} s")
+            held = [r['truth_age_ms'] for r in scans if 'truth_age_ms' in r]
+            if held:
+                exact = sum(a == 0.0 for a in held)
+                print(f'  truth pairing: {exact}/{len(held)} at the identical stamp, '
+                      f'oldest truth held {max(held):.1f} ms (the pose is constant between steps)')
             ages = [r['scan_age_ms'] for r in scans]
             print(f"  processing ms p50 {m['proc_p50_ms']:.1f} p95 {m['proc_p95_ms']:.1f} "
                   f"max {m['proc_max_ms']:.1f}; scan age at receipt ms p50 "
