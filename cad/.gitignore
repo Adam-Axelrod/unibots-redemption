@@ -1,0 +1,6 @@
+# Made from the designs: export and slice again instead
+exports/
+*.stl
+*.3mf
+*.gcode
+.*.swp
