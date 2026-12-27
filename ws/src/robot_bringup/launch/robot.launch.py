@@ -11,15 +11,49 @@ Only if the lidar is plugged into the Pi instead (see docs/hardware/lidar.md):
     ros2 launch robot_bringup robot.launch.py lidar:=true
     ros2 launch robot_bringup robot.launch.py lidar:=true lidar_port:=/dev/ttyACM0
 
+Once the parts are in our printed chassis (and CHASSIS_PRINTED is 1 in the firmware):
+    ros2 launch robot_bringup robot.launch.py chassis:=printed
+
 Check it worked:
     ros2 topic echo /scan --once     # lidar is alive
     ros2 topic echo /odom --once     # ESP32 + agent are alive
 """
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+
+from robot_bringup import printed_chassis
+
+# Where the sensors sit, in metres: forward, left, up. Measured on Yahboom's car. Those of
+# our printed chassis come from cad/params.py: see docs/hardware/chassis.md.
+YAHBOOM = {
+    ('base_footprint', 'base_link'): (0.0, 0.0, 0.05),
+    ('base_link', 'laser_frame'): (-0.0046412, 0.0, 0.094079),
+    ('base_link', 'imu_frame'): (-0.002999, -0.0030001, 0.031701),
+}
+NAMES = {'base_link': 'base_footprint_to_base_link',
+         'laser_frame': 'base_link_to_laser',
+         'imu_frame': 'base_link_to_imu'}
+
+
+def sensor_positions(context):
+    chassis = LaunchConfiguration('chassis').perform(context)
+    transforms = {'yahboom': YAHBOOM, 'printed': printed_chassis.TRANSFORMS}[chassis]
+    missing = [child for (_, child), at in transforms.items() if at is None]
+    if missing:
+        raise RuntimeError(
+            f'chassis:=printed needs the position of {", ".join(missing)}. Fill in '
+            'base_link, lidar and imu in cad/params.py and run scripts/robot_sizes.py')
+    return [
+        Node(
+            package='tf2_ros', executable='static_transform_publisher',
+            name=NAMES[child],
+            arguments=[*(str(v) for v in at), '0', '0', '0', parent, child],
+        )
+        for (parent, child), at in transforms.items()
+    ]
 
 
 def generate_launch_description():
@@ -37,6 +71,10 @@ def generate_launch_description():
             description='lidar serial device. /dev/oradar is the symlink made '
                         'by oradar.rules; fall back to /dev/ttyACM0 if the '
                         'udev rule is not installed'),
+        DeclareLaunchArgument(
+            'chassis', default_value='yahboom', choices=['yahboom', 'printed'],
+            description='which chassis the parts are in: decides where the '
+                        'lidar and IMU sit'),
 
         # Oradar/Orbbec MS200, for when it is plugged into the Pi over USB.
         # Off by default: ours plugs into the ESP32 board, which publishes
@@ -80,24 +118,5 @@ def generate_launch_description():
             output='screen',
         ),
 
-        # Where the sensors sit on the chassis. These were measured on Yahboom's
-        # car and must be re-measured on ours: see docs/hardware/chassis.md.
-        Node(
-            package='tf2_ros', executable='static_transform_publisher',
-            name='base_footprint_to_base_link',
-            arguments=['0', '0', '0.05', '0', '0', '0',
-                       'base_footprint', 'base_link'],
-        ),
-        Node(
-            package='tf2_ros', executable='static_transform_publisher',
-            name='base_link_to_laser',
-            arguments=['-0.0046412', '0', '0.094079', '0', '0', '0',
-                       'base_link', 'laser_frame'],
-        ),
-        Node(
-            package='tf2_ros', executable='static_transform_publisher',
-            name='base_link_to_imu',
-            arguments=['-0.002999', '-0.0030001', '0.031701', '0', '0', '0',
-                       'base_link', 'imu_frame'],
-        ),
+        OpaqueFunction(function=sensor_positions),
     ])
