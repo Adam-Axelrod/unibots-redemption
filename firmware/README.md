@@ -161,12 +161,15 @@ diagonally ([chassis.md](../docs/hardware/chassis.md#wheels)).
 
 ## When the chassis changes
 
-1. Update the numbers in [`main/chassis.h`](main/chassis.h). A value that looks
-   wrong, such as metres instead of millimetres, stops the build.
+1. Moving to our printed chassis: set `CHASSIS_PRINTED` to 1 in
+   [`main/chassis.h`](main/chassis.h). Its sizes come from [`cad/params.py`](../cad/params.py),
+   through `scripts/robot_sizes.py`: see [`cad/README.md`](../cad/README.md). For Yahboom's car,
+   change the numbers in `chassis.h` itself. A value that looks wrong, such as metres
+   instead of millimetres, stops the build.
 2. Rebuild and flash ([step 4](#4-flash)).
 3. If the motors were rewired, recheck the wheels lifted ([step 5](#5-check-the-wheels-lifted)).
-4. If the lidar or IMU moved, update `base_link_to_laser` and `base_link_to_imu` in
-   `ws/src/robot_bringup/launch/robot.launch.py`. That needs no reflash.
+4. If the lidar or IMU moved, update `lidar` and `imu` in `cad/params.py` (printed chassis) or
+   `YAHBOOM` in `ws/src/robot_bringup/launch/robot.launch.py`. That needs no reflash.
 
 ## Going back to Yahboom's firmware
 

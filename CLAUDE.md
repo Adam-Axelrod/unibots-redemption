@@ -55,6 +55,11 @@ Read it before changing anything that touches the real robot. The short version:
 | Camera | **none**. Don't design features that need one |
 | Collection mechanism | not decided yet |
 
+The parts are still in **Yahboom's car**: the printed chassis is in design, in
+[`cad/`](cad/README.md). The firmware (`CHASSIS_PRINTED 0`) and `robot.launch.py`
+(`chassis:=yahboom`) use Yahboom's sizes until the parts move over. Don't switch
+them unless asked.
+
 Three software layers, and it matters that they are separate.
 
 ### 1. ESP32-S3 (on the control board)
@@ -166,6 +171,27 @@ uses 42, which is fine and deliberate: it keeps laptop testing isolated. But if
 the Pi's shell is not on 20, the MCU's topics simply will not appear and nothing
 will say why.
 
+
+## The CAD
+
+[`cad/`](cad/README.md) holds the printed chassis as build123d Python. On Adam's PC
+(Altair) the `caad` command checks and draws it, and the same files are open in Adam's
+browser as the project `unibots`, updating live as you save.
+
+- **Sizes the software shares** (wheel base, track, wheels, sensor positions) live only
+  in `cad/params.py`. Change them there, run `python3 scripts/robot_sizes.py`, and commit
+  the copies it writes too. Never type such a number into a design, `chassis_printed.h`
+  or `printed_chassis.py`.
+- Read `caad guide` before changing a design. `caad tool get_selection` and
+  `caad tool get_notes` say what Adam is pointing at in the open page.
+- After every change: `caad check unibots/designs/chassis.py` (each part must be valid and
+  one solid), then `caad render` it and look at the picture. Say what else moved.
+- Changes are saved, not committed: work on a branch and open a pull request, as for code.
+  Work in the main checkout for CAD, as `caad` and the page only see that one.
+- **Printing** (Bambu P2S, only when Adam asks for that print): `caad export
+  unibots/designs/chassis.py --part left_claw`, lay the part flat, `bambu slice FILE.stl -o
+  FILE_sliced.3mf`, then `bambu status` and `bambu snapshot -o bed.jpg`. Look at the picture:
+  the bed must be clear. Tell Adam the time and filament, then `bambu print FILE_sliced.3mf --yes`.
 
 ## The competition
 
