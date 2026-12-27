@@ -18,7 +18,7 @@ our own chassis around them for [Unibots UK 2026-27](../unibots-rulebook-2026-27
 
 | Part | What | Source | Status |
 |---|---|---|---|
-| Chassis | Our own 3D-printed design, 200 x 200 mm | us | in design |
+| Chassis | Our own 3D-printed design, 200 x 200 mm | us, in [`cad/`](../../cad/README.md) | in design |
 | Wheels | Mecanum | bought separately | have |
 | Drive motors | 4x encoder motors | Yahboom car | have |
 | Motor controller | Yahboom MicroROS control board (ESP32-S3) | Yahboom car | have |
@@ -61,9 +61,9 @@ Fill these in as you find out, then move the answer into the right page.
 - Exact motor model: Yahboom's board docs say **310** motors, the car's README
   says **370**. Check the label on the motor.
 - What the `/servo_s1` and `/servo_s2` values mean (degrees, probably).
-- Where the sensors sit on our chassis. The offsets in
-  `ws/src/robot_bringup/launch/robot.launch.py` were measured on Yahboom's car
-  and must be re-measured.
+- Where the sensors sit on our chassis: `base_link`, `lidar` and `imu` in
+  [`cad/params.py`](../../cad/params.py). The offsets in use were measured on
+  Yahboom's car.
 
 ## Vendor documentation
 

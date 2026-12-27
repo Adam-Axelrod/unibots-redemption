@@ -183,7 +183,9 @@ node against the simulator. It takes a few minutes. A red ✗ means one of:
 | Check | What it means |
 |---|---|
 | **Every node registered in setup.py** | You added a node but did not add it to `console_scripts`. The error message tells you the exact line to paste. |
+| **CAD, firmware and ROS agree on the chassis** | You changed `cad/params.py` but not the copies. Run `python3 scripts/robot_sizes.py` and commit what it changes. |
 | **colcon build** | Python syntax error, or an import that does not resolve. |
+| **The real robot's launch file** | `robot.launch.py` doesn't start, or puts the lidar in the wrong place. |
 | **Smoke test** | Your node crashed within 8 seconds, ignored Ctrl-C, or the robot did not move. |
 
 Click **Details** next to the failed check to see the log. Fix it, commit, push,

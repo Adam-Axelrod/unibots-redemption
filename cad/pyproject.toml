@@ -1,0 +1,8 @@
+[project]
+name = "unibots-cad"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["build123d==0.13.*"]   # the version CAAD runs
+
+[tool.caad]
+format = 1

@@ -1,7 +1,9 @@
 # Chassis
 
 We are not using Yahboom's chassis. We are 3D printing our own, and reusing
-the Yahboom car's motors, control board, lidar and battery.
+the Yahboom car's motors, control board, lidar and battery. The design is in
+[`cad/`](../../cad/README.md); until it's printed the robot still drives on
+Yahboom's chassis, and the firmware and ROS use that one's sizes by default.
 
 ## Size
 
@@ -50,18 +52,19 @@ To design in from the start, all checked at inspection:
 ## Sensor positions
 
 `ws/src/robot_bringup/launch/robot.launch.py` publishes where the lidar and IMU
-sit relative to the robot's centre (`base_link`). The current numbers were
-measured on **Yahboom's** car and are wrong for ours. Once the chassis is
-printed, measure and update:
+sit relative to the robot's centre (`base_link`). Its default, `chassis:=yahboom`,
+has the numbers measured on **Yahboom's** car, which are wrong for ours. Those for
+`chassis:=printed` go in [`cad/params.py`](../../cad/params.py), and are still missing:
 
-| Transform | What to measure |
+| In `params.py` | What to measure |
 |---|---|
-| `base_footprint_to_base_link` | height of the chassis centre above the floor |
-| `base_link_to_laser` | lidar's centre: forward/back, left/right, height |
-| `base_link_to_imu` | control board's IMU chip: forward/back, left/right, height |
+| `base_link` | height of the chassis centre above the floor |
+| `lidar` | lidar's centre: forward, left, height |
+| `imu` | control board's IMU chip: forward, left, height |
 
-Distances in metres, forward is +x, left is +y, up is +z. The lidar's 0° must
-point straight ahead; if it's mounted rotated, add the yaw angle too.
+All in millimetres, from the point on the floor midway between the four wheels.
+Then run `python3 scripts/robot_sizes.py`. The lidar's 0° must point straight
+ahead; if it's mounted rotated, the launch file needs the yaw angle too.
 
 ## Collection mechanism
 

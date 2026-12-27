@@ -32,6 +32,10 @@ jobs:
       - name: Every node registered in setup.py
         run: python3 .github/scripts/check_entrypoints.py
 
+      # The printed chassis' sizes are in cad/params.py; the firmware and ROS have copies.
+      - name: CAD, firmware and ROS agree on the chassis
+        run: python3 scripts/robot_sizes.py --check
+
       - name: Install build tools
         run: |
           apt-get update
@@ -53,6 +57,10 @@ jobs:
       - name: Smoke test
         shell: bash
         run: timeout 600 .github/scripts/smoke_test.sh
+
+      - name: The real robot's launch file
+        shell: bash
+        run: timeout 120 .github/scripts/launch_test.sh
 
       # The build logs are the only way to debug a failure after the fact.
       - name: Upload build logs
